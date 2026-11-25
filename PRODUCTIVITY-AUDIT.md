@@ -19,6 +19,10 @@ run, and nothing was pushed.
 **Repository:** `/home/tomi/Cognithorin`, canonical `main` at `7509435` (not the
 stale `build/frontend` checkout).
 
+**Status:** Done (2026-11-25) — commit
+`d19d48525356398700ea3c228cf9c44665a4d348` on `build/packaged-network`
+(`fe-network: restore packaged client backend access`).
+
 **Evidence**
 
 - `android/app/src/main/AndroidManifest.xml:1-2` declares only `CAMERA`.
@@ -60,6 +64,22 @@ cleartext globally. Add a small manifest/plist regression test.
 being permitted. Do not use `NSAllowsArbitraryLoads` or a global Android
 cleartext opt-out. Verify a release build on Android and a packaged Apple build;
 those device/package checks were not run in this read-only audit.
+
+**Resolution and verification**
+
+- Added release `INTERNET`, scoped Apple local-networking ATS, macOS outgoing
+  network entitlements, and the macOS camera usage description.
+- Android cleartext remains denied by default, with an exception only for
+  `localhost` and `127.0.0.1`; no global cleartext or ATS bypass was added.
+- Added `tool/check_packaged_network_permissions_test.py`; all 4 XML/plist
+  regression tests passed via
+  `python3 -m unittest discover -s tool -p '*_test.py' -v`.
+- `flutter analyze` reported no issues; `flutter test` passed all 1,094 tests;
+  `git diff --check main..HEAD` passed and the build worktree was clean.
+- Package/device verification remains outstanding: `flutter build bundle --release`
+  was attempted but this Linux host has no Android SDK, and Apple packages cannot
+  be built here. The regression tests parse the changed XML and plist files
+  directly.
 
 ---
 
