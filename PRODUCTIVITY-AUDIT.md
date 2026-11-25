@@ -93,6 +93,10 @@ focused follow-up commits, not a blind revert of later work.
 
 ### 2. studio-platform's current CI workflow is too large for GitHub Actions to start
 
+**Status:** Done — 2026-11-25, commit `5b7581b` on `studio-platform` branch
+`build/ci`. The workflow-start blocker is fixed; the pre-existing live-smoke
+failures documented below remain a separate follow-up.
+
 **Repository:** `/home/tomi/studio-platform` at `31505d5`.
 
 **Evidence**
@@ -105,6 +109,27 @@ focused follow-up commits, not a blind revert of later work.
   **845 commits ahead**. Remote green runs therefore do not validate the current
   workflow.
 - The local validator checks syntax with `actionlint` but has no file-size guard.
+
+**Resolution evidence (2026-11-25)**
+
+- Extracted the inline heredoc body verbatim into
+  `backend/scripts/live_smoke.py`: 1,149,824 bytes, SHA-256
+  `b7acb650b88571647aed1269b568502240ee2fa78cb8009fa503a837f9b5d906`.
+- Replaced the inline step with `python backend/scripts/live_smoke.py` from the
+  repository root. `.github/workflows/ci.yml` fell from 1,375,704 to 5,551 bytes,
+  below GitHub's 512,000-byte (500 KB) limit.
+- Added `backend/scripts/check_workflow_sizes.py`, wired it into the existing
+  `validate-workflows` job, and added four boundary/regression tests in
+  `backend/tests/test_workflow_sizes.py`.
+- Verification: pinned actionlint v1.7.12 clean; workflow-size preflight clean;
+  `python3 -m pytest -q tests/test_workflow_sizes.py` passed (4 tests); all new
+  Python files compiled.
+- Ran the exact extracted smoke script against an isolated local ASGI server on
+  a free port (8000 was occupied). It reproduced the HEAD inline baseline
+  exactly: exit 1, 1,571 passing probes, and the same 406 pre-existing failure
+  labels. This confirms behavioral equivalence, not a green smoke suite. The
+  serial full backend suite was also attempted but exceeded a 120-second limit
+  at 15%; no product code was changed.
 
 Reproduce:
 
