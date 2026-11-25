@@ -1,279 +1,326 @@
 # Productivity Audit — 2026-11-25
 
-Point-in-time audit of the six requested repositories plus `opencode-scheduler`.
-No product code was edited, no tests/builds that write repository artifacts were
-run, and nothing was pushed.
+Point-in-time, read-only audit of the six requested product repositories plus
+`opencode-scheduler`. I made no changes to product code or scheduler state, and
+ran no builds, test suites, or service mutations. Nothing was pushed.
+
+The requested `/home/tomi/redfish` path does not exist. As in the prior audit,
+`/home/tomi/redfishopenbmc` was treated as the canonical redfish product;
+`/home/tomi/redfish-wt` contains only its linked worktrees.
+
+This report is saved at `/home/tomi/PRODUCTIVITY-AUDIT.md`, which is a symlink to
+`/home/tomi/opencode-scheduler/PRODUCTIVITY-AUDIT.md`. Only that report file is
+committed in `opencode-scheduler`.
 
 ## Ranked findings
 
 | Rank | Repository | Value / effort | Risk of fix |
 |---:|---|---|---|
-| 1 | Cognithorin (`main`) | Very high / very small | Low–medium |
-| 2 | goodideas + scheduler | Very high / small | Medium |
-| 3 | opencode-scheduler | High / very small | Low |
-| 4 | video-scout | High / small | Medium |
-| 5 | studio-platform | Medium–high / very small | Low |
-
-### 1. Packaged Cognithorin clients cannot reach the backend
-
-**Repository:** `/home/tomi/Cognithorin`, canonical `main` at `7509435` (not the
-stale `build/frontend` checkout).
-
-**Status:** Done (2026-11-25) — commit
-`d19d48525356398700ea3c228cf9c44665a4d348` on `build/packaged-network`
-(`fe-network: restore packaged client backend access`).
-
-**Evidence**
-
-- `android/app/src/main/AndroidManifest.xml:1-2` declares only `CAMERA`.
-  `INTERNET` exists only in the debug and profile manifests
-  (`android/app/src/debug/AndroidManifest.xml:6`,
-  `android/app/src/profile/AndroidManifest.xml:6`), so it is absent from release
-  builds.
-- The app makes real HTTP calls in
-  `lib/services/backend_service.dart:349-353` and
-  `lib/services/api_service/api_client.dart:288-292`; the default URL is cleartext
-  HTTP (`lib/main.dart:44`).
-- `ios/Runner/Info.plist:4-71` and `macos/Runner/Info.plist:4-31` have no ATS
-  exception, so default cleartext LAN connections are blocked.
-- `macos/Runner/Release.entitlements:4-7` grants only the app sandbox;
-  `macos/Runner/DebugProfile.entitlements:5-10` grants `network.server`, not
-  `network.client`. The macOS plist also lacks `NSCameraUsageDescription` even
-  though QR connection is a core flow.
-
-Reproduce from the canonical ref without trusting the working checkout:
-
-```bash
-git -C /home/tomi/Cognithorin show main:android/app/src/main/AndroidManifest.xml
-git -C /home/tomi/Cognithorin show main:android/app/src/debug/AndroidManifest.xml
-git -C /home/tomi/Cognithorin show main:ios/Runner/Info.plist
-git -C /home/tomi/Cognithorin show main:macos/Runner/Release.entitlements
-git -C /home/tomi/Cognithorin show main:macos/Runner/DebugProfile.entitlements
-```
-
-**Concrete one-commit fix**
-
-Add `INTERNET` to the main Android manifest. Add scoped
-`NSAllowsLocalNetworking` to the iOS and macOS plists, add
-`com.apple.security.network.client` to both macOS entitlements, and add a
-macOS camera usage description. If Android LAN HTTP is intentionally supported,
-add a narrowly scoped network-security config rather than enabling arbitrary
-cleartext globally. Add a small manifest/plist regression test.
-
-**Risk:** Low technically; medium security-policy impact because local HTTP is
-being permitted. Do not use `NSAllowsArbitraryLoads` or a global Android
-cleartext opt-out. Verify a release build on Android and a packaged Apple build;
-those device/package checks were not run in this read-only audit.
-
-**Resolution and verification**
-
-- Added release `INTERNET`, scoped Apple local-networking ATS, macOS outgoing
-  network entitlements, and the macOS camera usage description.
-- Android cleartext remains denied by default, with an exception only for
-  `localhost` and `127.0.0.1`; no global cleartext or ATS bypass was added.
-- Added `tool/check_packaged_network_permissions_test.py`; all 4 XML/plist
-  regression tests passed via
-  `python3 -m unittest discover -s tool -p '*_test.py' -v`.
-- `flutter analyze` reported no issues; `flutter test` passed all 1,094 tests;
-  `git diff --check main..HEAD` passed and the build worktree was clean.
-- Package/device verification remains outstanding: `flutter build bundle --release`
-  was attempted but this Linux host has no Android SDK, and Apple packages cannot
-  be built here. The regression tests parse the changed XML and plist files
-  directly.
+| 1 | `opencode-scheduler` + Cognithor/Cognithorin | Critical / small–medium | Medium |
+| 2 | `studio-platform` | Very high / small | Medium |
+| 3 | Cognithorin (`main`) | Very high / small–medium | Medium |
+| 4 | `goodideas` | Critical / medium + owner action | High security |
+| 5 | `video-scout` | High / very small | Low |
 
 ---
 
-### 2. goodideas runs two contradictory automation systems, and hybrid cron+chain schedules double-fire work
+### 1. Scheduler gates accept failed checks as green, merge them, and leave the Cognithor test lane stranded
 
-**Repository:** `/home/tomi/goodideas`, with job configuration in
-`/home/tomi/opencode-scheduler`.
+**Repositories:** `/home/tomi/opencode-scheduler`, `/home/tomi/Cognithor`, and
+`/home/tomi/Cognithorin`.
 
 **Evidence**
 
-- The repository contract requires one issue per run, Chinese commits, and
-  `gi-*` department ownership (`MULTI_DEPT.md:20-31`).
-- The still-active legacy fixer requires multiple issues per run, English
-  commits, and explicitly overrides repository `AGENTS.md`
-  (`/home/tomi/goodideas-loop/prompts/fixer.md:6-32`). Its runner still calls the
-  `goodideas-*` jobs the primary driver (`/home/tomi/goodideas-loop/runner.sh:3-5`).
-- `scheduler.py list --all` shows both systems enabled: legacy `#189`
-  `goodideas-auditor`, `#190` `goodideas-fixer`, `#192` `goodideas-refactor`, and
-  newer `#260/#261/#263/#264/#267` `gi-*` jobs.
-- The same jobs also have both cron schedules and chain parents. For example,
-  `goodideas-fixer` is scheduled every six hours **and** triggered by
-  `goodideas-auditor`; `goodideas-refactor` is scheduled every six hours **and**
-  triggered by `goodideas-fixer`. `gi-gate` is scheduled every two hours and
-  triggered by both checks. Scheduler semantics confirm that a parent finish
-  re-arms a child (`README.md:61-68`).
-- In the 24 hours ending 2026-11-25 17:36 UTC, activity logs record 3 auditor,
-  7 fixer, 10 refactor, and **37 `gi-gate` starts**. Representative outputs show
-  the waste: run `#14262` fixed nothing because every candidate collided, run
-  `#14375` invented another “never exhausted” translation review after the queue
-  was complete, and run `#14393` was a gate NO-OP.
+- `cog-ui-check#14423` is recorded as `status=SUCCESS`, `exit_code=0`, and
+  `check_passed=null`, but its output says `flutter test: FAIL — 1,090 passed,
+  5 failed` and `Verifier exit status: 1`.
+- The graph uses `cog-ui-check --(ALWAYS)--> cog-ui-gate`. The gate prompt only
+  checks scheduler `SUCCESS + exit 0`; `cog-ui-gate#14428` therefore merged
+  `857c646 gate: merge frontend essential fixes` into Cognithorin `main`.
+- The defect is systemic: `prod-check#14409` says `ALL_PASS false` and `exited 1`
+  while the scheduler also records `SUCCESS/exit=0`.
+- At the 18:12 CET snapshot, `cog-ui-check#14443` had reproduced the same five
+  Settings timer failures yet was still `SUCCESS/exit=0`; `cog-ui-gate#14444`
+  was running again. Immediate containment is warranted.
+- Root cause in `scheduler.py`: `check_passed` is populated only when a job has a
+  native `check_prompt` (`scheduler.py:729-768`). Otherwise `_run_final_status`
+  treats agent process exit 0 as success (`scheduler.py:933-944`), even when the
+  agent's report says the embedded verifier failed. `ALWAYS` links fire for
+  every terminal state (`scheduler.py:175-180`).
+- Cognithor has a second gate-wiring failure: `COORDINATION.md:9-20` does not
+  register a `test` department, while `list --all` shows `cognithor-test-check`
+  disabled, archived, and unlinked. `main...build/test` is `1 6`; the branch
+  contains P0 #250 fix `442993d`, diagnose fix `d4fd1ab`, and alarm race fix
+  `739f8ba`, none of which is on `main`. Gate rule 7 (`COORDINATION.md:27-29`)
+  cannot merge a lane that has no registered PASS check.
 
 Reproduce:
 
 ```bash
 python3 ~/opencode-scheduler/scheduler.py list --all
-python3 ~/opencode-scheduler/scheduler.py graph
-python3 ~/opencode-scheduler/scheduler.py runs goodideas-fixer --all --limit 12
-python3 ~/opencode-scheduler/scheduler.py runs goodideas-refactor --all --limit 12
-python3 ~/opencode-scheduler/scheduler.py runs gi-gate --all --limit 15
-python3 ~/opencode-scheduler/scheduler.py report 14262
-python3 ~/opencode-scheduler/scheduler.py report 14375
-python3 ~/opencode-scheduler/scheduler.py report 14393
+python3 ~/opencode-scheduler/scheduler.py graph cog-ui-gate
+python3 ~/opencode-scheduler/scheduler.py state cog-ui-check --json
+python3 ~/opencode-scheduler/scheduler.py report 14423
+python3 ~/opencode-scheduler/scheduler.py report 14428
+python3 ~/opencode-scheduler/scheduler.py report 14443
+python3 ~/opencode-scheduler/scheduler.py state cognithor-test-check --json
+git -C ~/Cognithor rev-list --left-right --count main...build/test
+git -C ~/Cognithor log --oneline main..build/test
 ```
 
-**Concrete one-commit fix plus operational cleanup**
+**Concrete fix**
 
-Make `gi-*` the sole documented system: update `MULTI_DEPT.md` to mark the legacy
-loop retired and state which rules win. Disable/hide `#189/#190/#192`. For each
-remaining chain, keep either the completion link or the cron fallback, not both:
-prefer `@once` children for audit → build → check → gate, with one explicit
-recovery timer. Bound “never exhausted” work so an empty queue stops instead of
-creating low-value reviews.
+1. Immediately disable `cog-ui-gate` and unlink it from `cog-ui-check` until the
+   verifier contract is repaired. This was **not** done during the audit.
+2. Recreate `cog-ui-check` with scheduler-native `--check-prompt` verification
+   that independently runs `flutter analyze` and the full `flutter test` suite
+   and ends with `CHECK: PASS` or `CHECK: FAIL`.
+3. Change check → gate to `SUCCESS`, and require all of: run `SUCCESS`,
+   `exit_code=0`, `check_passed=1`, and a fresh gate-side full test pass.
+4. Add a scheduler regression test proving that an agent report containing
+   `FAIL`/`exited 1` cannot become a green verifier result merely because the
+   outer agent process exited 0.
+5. Register `build/test` plus `cognithor-test-check` in `COORDINATION.md` and the
+   scheduler graph, review the six-commit delta, run the check, then land the
+   stranded fixes through the gate.
 
-**Risk:** Medium. Removing the wrong half of a hybrid schedule can stall useful
-work. Apply the scheduler changes after the documentation commit and verify one
-complete audit → fix → check → gate cycle before hiding the legacy jobs.
+**Risk:** Medium. Disabling/unlinking is low risk and prevents another bad
+merge; rebuilding verifier/gate semantics is medium risk and needs one complete
+red/green cycle. The already-landed failing merge should be repaired with
+focused follow-up commits, not a blind revert of later work.
 
 ---
 
-### 3. The studio relay watchdog performs 45 LLM runs per day while watching no relay
+### 2. studio-platform's current CI workflow is too large for GitHub Actions to start
 
-**Repository:** `/home/tomi/opencode-scheduler`.
+**Repository:** `/home/tomi/studio-platform` at `31505d5`.
 
 **Evidence**
 
-- Job `#259` `studio-relay-watchdog` is enabled every 30 minutes. Its prompt runs
-  `python3 /home/tomi/opencode-scheduler/relay_watchdog.py .`.
-- `relay_watchdog.py:58` treats every argument as a job-name seed. No job named
-  `.` exists, so `resolve_members()` returns empty and line 68 prints
-  `watchdog: no watched relay members found - nothing to do`.
-- Run `#14418` reports exactly that result. The 24-hour activity log contains
-  **45 starts** for this job.
-- The studio relay members are currently done/disabled, so the intended studio
-  relay is not active either.
+- `.github/workflows/ci.yml:113-118` starts an inline Python heredoc that ends at
+  `:22394-22398`.
+- The tracked workflow is **1,375,704 bytes / 22,439 lines**. GitHub's documented
+  per-workflow-file limit is **500 KB**; a larger workflow will not start runs.
+- `origin/main` still has a valid 391,149-byte workflow, but local `main` is
+  **845 commits ahead**. Remote green runs therefore do not validate the current
+  workflow.
+- The local validator checks syntax with `actionlint` but has no file-size guard.
 
 Reproduce:
 
 ```bash
-python3 ~/opencode-scheduler/scheduler.py state studio-relay-watchdog --json
-python3 ~/opencode-scheduler/scheduler.py report 14418
-python3 ~/opencode-scheduler/relay_watchdog.py .
-python3 ~/opencode-scheduler/scheduler.py graph
+wc -c ~/studio-platform/.github/workflows/ci.yml
+wc -l ~/studio-platform/.github/workflows/ci.yml
+git -C ~/studio-platform show origin/main:.github/workflows/ci.yml | wc -c
+git -C ~/studio-platform rev-list --count origin/main..main
 ```
 
-**Concrete low-risk fix**
+GitHub limit reference:
+<https://docs.github.com/en/actions/reference/limits>
 
-Disable/hide `#259` while the studio relay is complete. If another relay needs
-watching, invoke `relay_watchdog.py <real-root-job>` directly from a systemd timer
-or cron rather than spending an LLM run on a shell command. Add a regression test
-that a missing seed is an error, not a successful no-op.
+**Concrete one-commit fix**
 
-**Risk:** Low. Confirm no active relay depends on this job before disabling it.
-The scheduler daemon already performs `self_heal()`; this misconfigured job is
-not providing the relay stall detection its prompt claims.
+Extract the heredoc body verbatim into
+`backend/scripts/live_smoke.py`, replace the inline step with
+`python backend/scripts/live_smoke.py`, and add a workflow-size assertion to the
+existing validator. Compare the extracted body byte-for-byte, run `actionlint`,
+and execute the smoke script once against a local API before relying on CI.
+
+**Risk:** Medium. The extraction must preserve indentation, working directory,
+and exit behavior. Product behavior need not change, but a botched move could
+silently weaken the live-mode smoke gate.
 
 ---
 
-### 4. A clean video-scout checkout cannot build the UI
+### 3. Canonical Cognithorin main still blocks packaged clients; the existing fix branch is only partial
+
+**Repository:** `/home/tomi/Cognithorin`, canonical `main` at `920adb0`; the stale
+`build/frontend` checkout was not used.
+
+**Evidence**
+
+- `main:android/app/src/main/AndroidManifest.xml:1-2` declares only `CAMERA`.
+  `INTERNET` exists only in debug/profile manifests, so release source builds do
+  not request it.
+- Canonical `main` has no Android network-security configuration, so default
+  cleartext HTTP is denied on modern target SDKs.
+- `main:ios/Runner/Info.plist:1-71` has no local-network ATS exception.
+- `main:macos/Runner/Release.entitlements:5-6` grants only the app sandbox, not
+  `com.apple.security.network.client`; the macOS plist also lacks camera usage
+  metadata.
+- The app's real onboarding tests use LAN URLs such as `192.168.1.10` and
+  `10.0.0.9` (`main:test/widget/connect_screen_test.dart:286-317,367-390`).
+- `build/packaged-network` commit `d19d485` repairs the missing declarations and
+  adds a static regression test, but it is **not an ancestor of `main`**. Its
+  Android cleartext exception is loopback-only
+  (`build/packaged-network:android/app/src/main/res/xml/network_security_config.xml:5-9`),
+  so physical-phone LAN and Android-emulator `10.0.2.2` HTTP remain blocked.
+- Cherry-picking `d19d485` is mechanically conflict-free, but it is a baseline
+  repair, not closure of the general LAN transport issue.
+
+Reproduce from the canonical ref:
+
+```bash
+git -C ~/Cognithorin show main:android/app/src/main/AndroidManifest.xml
+git -C ~/Cognithorin show main:ios/Runner/Info.plist
+git -C ~/Cognithorin show main:macos/Runner/Release.entitlements
+git -C ~/Cognithorin show main:macos/Runner/Info.plist
+git -C ~/Cognithorin merge-base --is-ancestor d19d485 main; echo $?
+git -C ~/Cognithorin diff --stat main..build/packaged-network
+```
+
+**Concrete fix**
+
+Cherry-pick `d19d485` as the baseline permission repair. Then make an explicit
+transport-policy decision: prefer HTTPS for LAN backends, or narrowly permit the
+actual supported cleartext hosts/emulator path. Add iOS local-network privacy
+metadata if required, wire the static permission test into CI, and verify a
+signed package/device connection. Do not describe the loopback-only branch as a
+complete LAN fix.
+
+**Risk:** Medium. Broad Android cleartext or `NSAllowsArbitraryLoads` would expose
+JWTs, credentials, and passkeys to interception. Apple entitlement changes also
+require rebuild/re-sign and possibly re-notarization; source merging does not
+update installed packages.
+
+---
+
+### 4. goodideas tracks credential-shaped environment data while its blocked issue generates repeated no-op work
+
+**Repository:** `/home/tomi/goodideas` at `16830b0f`, with scheduler job
+`goodideas-fixer`.
+
+**Evidence**
+
+- `analysis-service/.env` is tracked (`git ls-files -s` returns a blob), while
+  `.gitignore:1-48` has no environment-file ignore rules. The component README
+  claims `.env` is ignored.
+- Critical issue `issues/open/0516-deployment-drift-committed-secrets.md:12-22`
+  documents committed production-shaped credentials and bundles actionable
+  nginx/path/service drift with owner-only rotation/history cleanup.
+- The issue has **28** `Re-confirmed at:` entries (`:51-78`) and no remediation.
+- `goodideas-fixer` has both a six-hour cron and a chain parent, **130 lifetime
+  runs**, and **8 starts in the last 24 hours**. Recent completed runs repeatedly
+  report 58 skipped issues, one blocked issue, and zero code fixes. Current main
+  has 23 pre-existing WIP paths, so collision protection skips the queue.
+- Since 2026-11-20, `showcase/SHOWCASE-LOG.md` received **29** commits; the log
+  contains many explicit “no source change, append log only” rounds.
+
+Reproduce without printing secret values:
+
+```bash
+git -C ~/goodideas ls-files -s analysis-service/.env
+git -C ~/goodideas check-ignore -v analysis-service/.env || true
+grep -c 'Re-confirmed at:' ~/goodideas/issues/open/0516-deployment-drift-committed-secrets.md
+git -C ~/goodideas rev-list --count --since=2026-11-20 HEAD -- showcase/SHOWCASE-LOG.md
+python3 ~/opencode-scheduler/scheduler.py state goodideas-fixer --json
+```
+
+**Concrete fix**
+
+1. Owner rotates every exposed credential first; untracking alone is not
+   remediation.
+2. Add environment ignore rules with explicit exceptions, remove
+   `analysis-service/.env` from the index while preserving the local file, and
+   coordinate history cleanup.
+3. Split #0516: keep secret rotation/history purge as an owner-only blocker;
+   move nginx/path/service drift into a normal actionable issue.
+4. Exclude owner-blocked items from builder queues and make a no-change run a
+   true `NO-OP` with no log-only commit. Pause `goodideas-fixer` until the WIP set
+   and queue are clean.
+
+**Risk:** High security impact if handled incorrectly. History rewrite and
+force-push need coordination; do not mark the secret issue done merely because
+the current file is untracked.
+
+---
+
+### 5. video-scout's tracked acceptance test poisons DATABASE_URL, but ISS-0056 is closed and nightly keeps re-observing the failure
 
 **Repository:** `/home/tomi/video-scout` at `da70727`.
 
 **Evidence**
 
-- Tracked `ui/src/components/DigestPanel.vue:4,6` imports `DigestItem.vue` and
-  `../digest`.
-- Tracked `ui/src/components/IdeaDrawer.vue:4` imports `ResearchBrief.vue`.
-- All three imported files exist only as untracked working-tree files. These
-  checks fail against `HEAD`:
+- `tests/test_iss0275_title_variant_echo.py:318-320` assigns `DATABASE_URL` to a
+  SQLite file inside `TemporaryDirectory`. When the context exits, the directory
+  is deleted but the environment variable remains. The test file is tracked.
+- `tests/conftest.py:30-31,47-55` already provides a per-session database and
+  resets tables before/after every test; the manual temporary DB is redundant
+  and harmful.
+- `PROGRESS.md:55-61` records **286 failed / 2,323 passed / 68 errors**, with all
+  68 setup errors caused by the deleted `iss0275.db` path and a large downstream
+  cascade.
+- `issues/ISS-0056.md:3` says `status: done`, while `:81` explicitly says the
+  mid-suite mutation was “Not fixed this run.” The working-tree issue history has
+  eight 2026-11-25 evidence entries, but the status remains closed.
+- The scheduler runs `ps-nightly` daily and also chains it from `ps-gate`
+  (`graph`: `ps-gate --(ALWAYS)--> ps-nightly`). `PROGRESS.md` records concurrent
+  duplicate nightlies writing the same log, wasting hours of test time.
+
+Reproduce:
 
 ```bash
-git -C /home/tomi/video-scout cat-file -e HEAD:ui/src/components/DigestItem.vue
-git -C /home/tomi/video-scout cat-file -e HEAD:ui/src/components/ResearchBrief.vue
-git -C /home/tomi/video-scout cat-file -e HEAD:ui/src/digest.js
+git -C ~/video-scout show HEAD:tests/test_iss0275_title_variant_echo.py | nl -ba | sed -n '309,325p'
+git -C ~/video-scout ls-files -s tests/test_iss0275_title_variant_echo.py
+sed -n '27,56p' ~/video-scout/tests/conftest.py
+sed -n '55,61p' ~/video-scout/PROGRESS.md
+sed -n '1,5p;79,83p' ~/video-scout/issues/ISS-0056.md
+python3 ~/opencode-scheduler/scheduler.py graph ps-nightly
 ```
 
-A fresh clone therefore lacks required modules, even though the current dirty
-working tree can hide the problem. There is also no CI clean-clone build to catch
-it.
-
 **Concrete one-commit fix**
 
-Review the three existing untracked source files, confirm they are intended and
-complete, then commit only those explicit paths. In the same reproducibility
-commit, add a minimal clean-clone check that runs `npm ci && npm run build` in
-`ui/`. Do not sweep the unrelated backup files or other WIP.
+Reopen ISS-0056, remove the redundant `TemporaryDirectory`/`DATABASE_URL` block,
+and use the existing `conftest.py` isolation. Add an assertion that
+`DATABASE_URL` is unchanged after the acceptance test. Run the affected test
+plus representative following tests, then one full suite when the host is
+quiet. Keep only one nightly trigger to avoid concurrent writers.
 
-**Risk:** Medium until the untracked files are reviewed: they may be unfinished
-user work. Build in the current tree first, then verify from a temporary clean
-worktree. No UI build was run during this audit because it writes `ui/dist`.
-
----
-
-### 5. studio-platform CI executes both full test suites twice
-
-**Repository:** `/home/tomi/studio-platform`.
-
-**Evidence**
-
-- Frontend CI runs `npm test` and then `npm run test:coverage`
-  (`.github/workflows/ci.yml:46-49`). Both scripts are full Vitest runs:
-  `frontend/package.json:10-11`.
-- Backend CI runs plain pytest and then the entire suite again under coverage
-  (`.github/workflows/ci.yml:73-76`).
-- The coverage commands already fail when tests fail, so the plain runs add no
-  gate coverage.
-
-**Concrete one-commit fix**
-
-Delete the two plain test steps and rename the coverage steps to “Test with
-coverage.” Keep the existing coverage thresholds unchanged.
-
-**Risk:** Low. Confirm locally that `vitest run --coverage` and
-`pytest --cov-fail-under=90` return nonzero on a failing test; both are standard
-fail-on-test-failure modes. This saves two complete suite executions per CI run
-without reducing coverage.
+**Risk:** Low. The autouse fixture already isolates this test. If a separate
+engine is genuinely required, use a monkeypatched environment plus an engine
+fixture rather than a persistent bare assignment.
 
 ---
 
 ## Scope and method
 
-- Audit time: 2026-11-25 17:36:58 +01:00.
-- Read each repository's README and VISION/vision material. Cognithorin has no
-  VISION file; `UX-REVIEW.md` is its de facto tracker. redfish has no VISION file;
-  `documentations/project_goal/goal.md` supplies the long-term vision.
-- `/home/tomi/redfish` does not exist. `/home/tomi/redfishopenbmc` was treated as
-  canonical because its README, automation runbook, and scheduler prompt all
-  identify that checkout. Related `redfish-wt/*` directories are linked
-  worktrees, not separate products.
-- Cognithorin was inspected from a detached temporary worktree at canonical
-  `main` (`7509435`). The stale `build/frontend` checkout was not used for product
-  evidence.
-- Scheduler inspection used `list --all`, `graph`, `overview`, `health`,
-  `state --json`, `runs`, `report`, and activity-log parsing. No raw SQL was used.
-- No product files were modified. Existing dirty working trees were treated as
-  user/scheduler work and left untouched. Scheduled workers were active during
-  the audit, so repository heads and job state are a snapshot rather than a
-  stable quiescent baseline.
+- Audit window: 2026-11-25 approximately 17:36–18:12 CET.
+- Read each repository's root README and VISION/vision material. Cognithorin had
+  no VISION at the initial `857c646` snapshot; `VISION.md` was added on `main`
+  during the audit and was read at the final ref. goodideas and studio-platform
+  use their roadmap, vision, backlog, and coordination documents instead of a
+  root VISION file. redfish uses `documentations/project_goal/goal.md`.
+- Cognithorin product evidence came from `git show main:...`,
+  `git ls-tree ... main`, and `git grep ... main`; the stale `build/frontend`
+  checkout was not treated as canonical.
+- Scheduler inspection used `list --all`, `graph`, `overview`, `state --json`,
+  `runs`, and `report`. No raw SQL was used. Snapshot: 33 active jobs, 7 running,
+  55 chains, 94 hidden/archived jobs.
+- Exact cross-repository blob comparison found no substantive duplicated product
+  implementation. The duplication is operational: overlapping automation
+  policies, copied documentation, and repeated gate/log work.
+- Existing dirty trees and active scheduled workers were treated as user work
+  and left untouched. Heads and scheduler state moved during the audit, so this
+  is a moving snapshot rather than a quiescent baseline.
+- Full builds, test suites, package/device checks, and live-service mutations
+  were not run. Test results quoted from repository logs are recorded evidence,
+  not independently rerun results.
 
 ## Repository snapshots
 
 | Repository | Ref inspected | State |
 |---|---|---|
-| Cognithor | `main` `2def120` | clean |
-| Cognithorin | `main` `7509435` | canonical worktree clean; stale checkout left untouched |
-| goodideas | `main` `f02a213e` | 23 pre-existing dirty paths |
-| studio-platform | `main` `56a69e7` | active scheduled workers; dirty count changed during audit |
-| redfishopenbmc | `main` `5e7eac0` | clean |
+| Cognithor | `main` `8ab9ad3` | 22 pre-existing dirty/untracked paths |
+| Cognithorin | `main` `920adb0` | canonical ref via Git; stale checkout left untouched |
+| goodideas | `main` `16830b0f` | 23 pre-existing dirty/untracked paths |
+| studio-platform | `main` `31505d5` | 2 dirty paths from concurrent work |
+| redfish (`redfishopenbmc`) | `main` `636f165` | clean |
 | video-scout | `master` `da70727` | 18 dirty/untracked paths |
-| opencode-scheduler | `master` `e775a86` | 41 pre-existing dirty/untracked paths; only this report is committed |
+| opencode-scheduler | `master` `cf51ba2` | 41 pre-existing dirty/untracked paths; only this report is committed |
 
 ## Verification limits
 
-Static inspection and read-only commands were used. Full Python, Flutter, JVM,
-Node, live-service, GPU, and packaged-device checks were not run because they can
-write caches/build artifacts or interfere with active scheduled workers. Claims
-above are tied to file evidence, scheduler records, or commands that were
-actually executed.
+The highest-risk runtime claims still need targeted verification after the fixes:
+Cognithorin signed-package connectivity, studio-platform's extracted smoke script
+in real CI, goodideas credential rotation/history cleanup, and one clean
+video-scout suite run. None of those actions was performed in this read-only job.
