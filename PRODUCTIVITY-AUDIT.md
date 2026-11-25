@@ -166,7 +166,30 @@ when the currently red suite becomes visible. Do not delete run history.
 
 ---
 
-### 3. studio-platform's CI-size fix is stranded on a side branch while `main` regrows past GitHub's limit
+### 3. [DONE] studio-platform's CI-size fix is stranded on a side branch while `main` regrows past GitHub's limit
+
+**Status:** Done (2026-11-25). Landed on canonical `main` in commit
+`e7b3401fd2e11dc049a84e81686364a6cb32d6e4` (also the tip of
+`build/ci-productivity`).
+
+**Resolution evidence**
+
+- Reapplied the extraction on current `main`: `.github/workflows/ci.yml` fell
+  from **1,388,965 bytes / 22,675 lines** to **5,458 bytes / 158 lines**.
+- The complete current inline smoke body, including the newer workspace weekday
+  checks, was moved verbatim to `backend/scripts/live_smoke.py`. The extracted
+  body matches the pre-fix heredoc byte-for-byte (SHA-256
+  `a30a20bfad4eba78602d5148684ab3259f09544526689b6862652449a95ad203`).
+- Removed the standalone frontend and backend `Test` steps; their coverage
+  commands remain the single execution of each suite.
+- Added `backend/scripts/check_workflow_sizes.py`, six workflow-hygiene
+  regression tests, and binding `studio-ci` instructions in
+  `docs/AGENT_WORKFLOW.md` forbidding new inline smoke heredocs. No scheduler
+  state, model/provider configuration, packages, or system settings changed.
+- Verification: `actionlint` passed; the workflow-size guard passed;
+  `python3 -m pytest -q tests/test_workflow_sizes.py` reported **6 passed**;
+  the extracted script passed a local in-memory ASGI smoke with **2,233
+  successful checks**. Existing unrelated working-tree changes were preserved.
 
 **Repository:** `/home/tomi/studio-platform`.
 
@@ -340,8 +363,9 @@ it must pass without borrowing files from the working tree.
 
 - Cognithorin `0559572` (lazy Settings tabs) landed on `main` as `0985a09` while
   the audit was running; it is therefore not reported as open work.
-- studio-platform's earlier workflow-size fix remains open relative to `main`
-  despite existing on `build/ci`; finding 3 corrects the prior “Done” status.
+- studio-platform's earlier workflow-size fix was stranded on `build/ci` during
+  the audit; finding 3 is now Done after reapplying it on current `main` in
+  `e7b3401fd2e11dc049a84e81686364a6cb32d6e4`.
 - video-scout's gate filed ISS-0347–0351 near the end of the audit. Finding 2
   recommends fixing the trigger/nightly contract first, not permanently
   disabling useful defect discovery.
