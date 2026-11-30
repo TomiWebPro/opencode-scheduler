@@ -26,6 +26,13 @@ SCHEDULER=~/opencode-scheduler/scheduler.py
 # Or use the symlink (if ~/bin is in PATH)
 SCHEDULER=ocsched
 
+# --- PREFERRED: tiny state views (use these first, not raw SQL) ---
+python3 $SCHEDULER overview            # 10-line summary: active/running/due/failures
+python3 $SCHEDULER overview --json     # machine-readable version
+python3 $SCHEDULER health              # one line per job, no prompts
+python3 $SCHEDULER state <name>        # curated job state: links + last 3 runs
+python3 $SCHEDULER state <name> --json # machine-readable version
+
 # --- Add a job ---
 # cron expression (5 fields: min hour dom month dow)
 python3 $SCHEDULER add --name <name> --prompt "<prompt>" --schedule "0 21 * * *" --auto
@@ -40,12 +47,36 @@ python3 $SCHEDULER add --name <name> --prompt "<prompt>" --once --auto
 python3 $SCHEDULER add --name <name> --prompt "<prompt>" --every 1h --auto \
   --check-prompt "Verify that <expected outcome>."
 
+# --- Chains: auto-start after another job finishes (one-to-many) ---
+# child waits for parent(s); --on SUCCESS (default) | FAILURE | ALWAYS
+python3 $SCHEDULER add --name step2 --prompt "..." --once --auto --after step1
+python3 $SCHEDULER add --name fanout --prompt "..." --once --auto --trigger worker-a,worker-b
+python3 $SCHEDULER link step3 --after step1,step2 --on SUCCESS
+python3 $SCHEDULER unlink step3 --after step2   # or: unlink step3 --all
+python3 $SCHEDULER graph                        # all chains
+python3 $SCHEDULER graph step3                  # chains touching one job
+
+# --- Relay loops (self-continuing workforce) -----------------------------
+# Cycles are refused by default. Opt in with --allow-cycle to close a loop.
+# Pattern: make each node @once, link A->B->C->A with --on ALWAYS, and give
+# only the root job no parent (so it starts immediately). trigger_dependents()
+# re-arms the next job the instant the previous one finishes — no cron needed.
+python3 $SCHEDULER add --name relay-a --prompt "..." --once --auto
+python3 $SCHEDULER add --name relay-b --prompt "..." --once --auto --after relay-a --after-on ALWAYS
+python3 $SCHEDULER link relay-a --after relay-b --on ALWAYS --allow-cycle
+# @once jobs with a parent are parked at creation (next_run far future), so
+# only the root fires on setup; the chain then drives every subsequent run.
+
 # --- Manage ---
-python3 $SCHEDULER list                    # all jobs
-python3 $SCHEDULER status <name>           # job details + recent runs
+python3 $SCHEDULER list                    # active jobs (archived/done hidden)
+python3 $SCHEDULER list --all              # everything including archived/done
+python3 $SCHEDULER hide <name>             # hide from default views (less context noise)
+python3 $SCHEDULER unhide <name>           # (= archive/unhide)
+python3 $SCHEDULER status <name>           # job details + recent runs + chain links
 python3 $SCHEDULER run-now <name>          # trigger immediately
 python3 $SCHEDULER enable <name>           # re-enable
 python3 $SCHEDULER disable <name>          # pause
+python3 $SCHEDULER rename <old> <new>      # rename in place (keeps runs + links)
 python3 $SCHEDULER remove <name>           # delete one job
 python3 $SCHEDULER clear                   # delete ALL jobs (asks confirmation)
 python3 $SCHEDULER clear -y                # delete ALL jobs (skip confirmation)
@@ -55,6 +86,12 @@ python3 $SCHEDULER runs                    # recent runs
 python3 $SCHEDULER runs -v                 # with report excerpts
 python3 $SCHEDULER report <run_id>         # full agent report
 python3 $SCHEDULER journal                 # timeline of everything
+
+# --- Live agents (how many are deployed, on what task) ---
+oc-log                             # live refreshing TUI (global shortcut)
+oc-log agents                      # one-shot snapshot (or: $SCHEDULER agents)
+python3 $SCHEDULER agents --json           # machine-readable snapshot
+python3 $SCHEDULER top -n 5                # refresh every 5s
 ```
 
 ## Schedules
@@ -83,19 +120,33 @@ date "+%H %M %d %m"   # e.g. "14 30 23 08"
 
 ## Rules
 
-1. **Prompts must be self-contained.** Conversation context does not survive.
+1. **Never query `scheduler.db` with raw SQL.** Use `overview` / `health` /
+   `state --json` — they hide archived/done jobs and truncate prompts/blobs so
+   small models don't drown in context. Raw SQL is an escape hatch only.
+   (`sqlite3` CLI is not installed; `list --all` / `runs --all` reveal hidden items.)
+
+2. **Chains beat polling.** If task B needs task A's result, use
+   `--after A` / `link B --after A` instead of scheduling B on a timer or
+   rechecking A later. One parent can trigger many children (fan-out); one child
+   can wait for many parents (fan-in, waits for ALL of them).
+
+3. **Hide finished clutter.** One-shot jobs that are done (`hide <name>`) stay
+   in history but leave default views. Never `remove` a job just to declutter —
+   history is valuable.
+
+4. **Prompts must be self-contained.** Conversation context does not survive.
    Include all necessary details in the prompt string itself.
 
-2. **Use `--auto` only with trusted prompts.** It auto-approves all tool
+5. **Use `--auto` only with trusted prompts.** It auto-approves all tool
    permissions (bash, edit, etc.). Never use with untrusted user input.
 
-3. **Default timeout is 600s (10 min).** Override with `--timeout N`.
+6. **Default timeout is 10800s (3h).** Override with `--timeout N`.
    Verification and report steps get at least 120s each.
 
-4. **Successful runs auto-email TomiWebPro@gmail.com** with a quality report.
+7. **Successful runs auto-email TomiWebPro@gmail.com** with a quality report.
    Check `scheduler.py journal` for `email_sent` events.
 
-5. **Prompts should be concise but complete.** The agent running the task
+8. **Prompts should be concise but complete.** The agent running the task
    has no memory of prior context.
 
 ## Rechecks (when the user asks to recheck a task at some later time)

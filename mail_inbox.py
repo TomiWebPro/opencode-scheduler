@@ -95,7 +95,7 @@ You must NEVER run a long or heavy task inline, and you must NEVER wait for it.
   generation, anything that takes more than ~30s), DO NOT do it yourself.
   Schedule it with:
     python3 {scheduler} add --name <name> --prompt "<self-contained prompt>" --once --auto --timeout N
-  (N in seconds; use generous values like 1800+ for heavy work). The job's
+  (N in seconds; default is 10800 = 3h, which suits heavy work). The job's
   prompt must be written so that its final output IS the answer the user wants
   (e.g. for a roundtable, run it FOREGROUND and print the full summary). The
   scheduler will email that exact output back to the user automatically — you do

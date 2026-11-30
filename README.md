@@ -5,7 +5,7 @@ after every run and a full journal of what was done, when, and how well.
 
 ## How tasks run
 
-Each execution spawns (with a per-job `--timeout` in seconds, default 600):
+Each execution spawns (with a per-job `--timeout` in seconds, default 10800 = 3h):
 
 ```
 opencode run "<prompt>" --title "<job>-<timestamp>" [--dir D] [--agent A] [-m M] [--auto] --format json
@@ -41,6 +41,79 @@ After the task finishes, the scheduler may run up to two more opencode calls:
 - cron: `--schedule "*/30 * * * *"` (min hour dom mon dow)
 - interval: `--every 30m` / `2h` / `1d`
 - once: `--once` (runs once then disables itself)
+
+## Chains (auto-start after another job finishes)
+
+One-to-many DAG stored in `job_links(child, parent, on_status)`:
+
+```bash
+# B auto-starts after A succeeds (default condition SUCCESS)
+python3 scheduler.py add --name B --prompt "..." --once --auto --after A
+# fan-out: C1 and C2 auto-start after P finishes
+python3 scheduler.py add --name P --prompt "..." --schedule "0 6 * * *" --auto --trigger C1,C2
+# link/unlink existing jobs; --on SUCCESS|FAILURE|ALWAYS
+python3 scheduler.py link B --after A1,A2 --on SUCCESS
+python3 scheduler.py unlink B --after A2
+python3 scheduler.py graph            # parent --(on)--> child for all chains
+python3 scheduler.py graph B         # chains touching one job
+```
+
+Semantics: when a parent finishes, children whose condition matches
+(`SUCCESS` = final SUCCESS; `FAILURE` = FAILURE/TIMEOUT/QUOTA/ABORTED;
+`ALWAYS` = anything) are set `pending` with `next_run_at=now`, so the daemon
+picks them up on the next poll. Fan-in waits for ALL listed parents (each
+parent fires independently — the child runs once per parent finish unless you
+coordinate schedules). Guards: archived/disabled/already-running children are
+skipped (logged as `chain_skipped`); done one-shot children are re-armed;
+cycles are rejected at link time.
+
+### Relay loops / stall recovery
+
+A self-continuing loop is a cycle of `@once` jobs linked with `--on ALWAYS`
+(`--allow-cycle` at link time). The baton is passed by `trigger_dependents()`,
+not by a schedule, so a node that dies before reporting a finish used to kill
+the whole loop silently. That is now handled in two layers:
+
+- `self_heal()` detects a dead worker (no live `opencode run` process for a
+  young run, or a run past `timeout_s + 180s`), marks it ABORTED and fires its
+  `ALWAYS` children with final status `ABORTED` (`relay_recovered` journal
+  event). Nodes inside a cycle stay `done` so the loop does not get two
+  workers; their successor re-arms them on the next lap.
+- `relay_watchdog.py` re-runs that heal and kicks a watched relay whose last
+  run is older than `RELAY_STALL_S` (default 45m) with no member running:
+
+  ```bash
+  python3 relay_watchdog.py                    # watches the studio relay
+  python3 relay_watchdog.py other-job          # any relay member
+  ```
+
+  Scheduled as `studio-relay-watchdog` (`@every 30m`). Set `RELAY_STALL_S`
+  in the environment to tune the threshold.
+
+## Hiding clutter (default views exclude archived + done)
+
+```bash
+python3 scheduler.py hide <name>     # or: archive <name>
+python3 scheduler.py unhide <name>
+python3 scheduler.py list            # hides archived + done (+count hint)
+python3 scheduler.py list --all      # everything
+python3 scheduler.py runs            # hides runs of archived jobs
+python3 scheduler.py runs --all
+```
+
+## Agent-friendly state (no raw SQL needed)
+
+```bash
+python3 scheduler.py overview          # active/running/due-next/last-5-failures/chains/hidden
+python3 scheduler.py health            # one line per job, no prompts
+python3 scheduler.py state <name>      # curated job: links + last 3 runs, prompt truncated
+python3 scheduler.py overview --json   # machine-readable variants (also health/state/list/graph)
+python3 scheduler.py state <name> --json --full   # full prompt when really needed
+```
+
+Prefer these over direct SQLite. The `sqlite3` CLI is not installed on this
+machine; raw `python3 -c sqlite3` against `scheduler.db` is an escape hatch
+only (risk: WAL locking + context bloat — helpers already truncate).
 
 ## Model selection
 
@@ -110,6 +183,8 @@ python3 scheduler.py add --name cleanup --prompt "..." --once
 # inspect
 python3 scheduler.py list
 python3 scheduler.py status nightly-tests
+oc-log                              # live TUI: agents deployed per task (global shortcut)
+oc-log agents                       # one-shot snapshot
 python3 scheduler.py runs -v                 # history w/ report excerpts
 python3 scheduler.py report <run_id>         # full agent report for a run
 python3 scheduler.py journal                 # timeline of everything
@@ -134,8 +209,9 @@ scheduler.py report 42        # read SCORE/VERDICT from the report text
 
 Machine-readable event stream for automation: `logs/activity.jsonl`
 (one JSON object per line: `run_start`, `task_finished`, `check_finished`,
-`report_generated`, ...). Query SQLite directly if needed:
-`sqlite3 scheduler.db 'select id,report_score,status from runs order by id desc limit 10;'`
+`report_generated`, `chain_triggered`, ...). For state, use the helpers
+(`overview --json`, `health --json`, `state <job> --json`) — they hide
+archived/done jobs and truncate blobs. Direct SQLite reads are a last resort.
 
 ## Email Notifications
 

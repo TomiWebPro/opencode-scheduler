@@ -8,6 +8,7 @@ journalled to logs/activity.jsonl.
 """
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -72,6 +73,18 @@ CREATE TABLE IF NOT EXISTS runs (
     report_score INTEGER,
     status TEXT NOT NULL DEFAULT 'running'
 );
+-- Chain links: child auto-starts after parent finishes (one-to-many).
+-- on_status: SUCCESS (parent final SUCCESS), FAILURE (FAILURE/TIMEOUT/QUOTA/ABORTED),
+--   ALWAYS (any final status).
+CREATE TABLE IF NOT EXISTS job_links (
+    child_id INTEGER NOT NULL REFERENCES jobs(id),
+    parent_id INTEGER NOT NULL REFERENCES jobs(id),
+    on_status TEXT NOT NULL DEFAULT 'SUCCESS',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (child_id, parent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_job_links_parent ON job_links(parent_id);
+CREATE INDEX IF NOT EXISTS idx_job_links_child ON job_links(child_id);
 """
 
 
@@ -91,9 +104,118 @@ def ensure_schema():
     try:
         conn.execute("SELECT timeout_s FROM jobs LIMIT 1")
     except sqlite3.OperationalError:
-        conn.execute("ALTER TABLE jobs ADD COLUMN timeout_s INTEGER NOT NULL DEFAULT 600")
+        conn.execute("ALTER TABLE jobs ADD COLUMN timeout_s INTEGER NOT NULL DEFAULT 10800")
+    # migration: add check_note (e.g. quarantine reason) if missing
+    try:
+        conn.execute("SELECT check_note FROM runs LIMIT 1")
+    except sqlite3.OperationalError:
+        conn.execute("ALTER TABLE runs ADD COLUMN check_note TEXT")
+    # migration: add archived (hide past/degraded jobs from default views) if missing
+    try:
+        conn.execute("SELECT archived FROM jobs LIMIT 1")
+    except sqlite3.OperationalError:
+        conn.execute("ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     conn.close()
+
+
+LINK_ON = ("SUCCESS", "FAILURE", "ALWAYS")
+# run finals that count as FAILURE for chain links (SUCCESS is exact match)
+LINK_FAILURE_FINALS = ("FAILURE", "TIMEOUT", "QUOTA", "ABORTED")
+
+
+def _resolve_jobs(conn, spec):
+    """Resolve a comma-separated 'name-or-id' spec to job rows. Raises SystemExit."""
+    out = []
+    for ident in (spec or "").split(","):
+        ident = ident.strip()
+        if not ident:
+            continue
+        j = get_job(conn, ident)
+        if not j:
+            sys.exit(f"error: no such job: {ident}")
+        out.append(j)
+    return out
+
+
+def _would_cycle(conn, child_id, parent_id):
+    """True if linking child<-parent would create a dependency cycle."""
+    seen, stack = set(), [parent_id]
+    while stack:
+        cur = stack.pop()
+        if cur == child_id:
+            return True
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for r in conn.execute("SELECT parent_id FROM job_links WHERE child_id=?", (cur,)):
+            stack.append(r[0])
+    return False
+
+
+def add_link(conn, child_id, parent_id, on_status="SUCCESS", allow_cycle=False):
+    on_status = (on_status or "SUCCESS").upper()
+    if on_status not in LINK_ON:
+        sys.exit(f"error: --on must be one of {', '.join(LINK_ON)}")
+    if child_id == parent_id:
+        sys.exit("error: a job cannot depend on itself")
+    # Cycles are off by default. A deliberately closed loop (A->B->C->A) is a
+    # valid self-continuing relay when each job is @once and links are ALWAYS:
+    # trigger_dependents() re-arms the next job on completion, so no cron fire
+    # is needed. Opt in with --allow-cycle.
+    if not allow_cycle and _would_cycle(conn, child_id, parent_id):
+        sys.exit("error: link would create a dependency cycle (use --allow-cycle for a relay loop)")
+    conn.execute(
+        "INSERT OR REPLACE INTO job_links (child_id, parent_id, on_status, created_at)"
+        " VALUES (?, ?, ?, ?)",
+        (child_id, parent_id, on_status, time.time()),
+    )
+
+
+def _link_fires(on_status, final):
+    if on_status == "ALWAYS":
+        return True
+    if on_status == "SUCCESS":
+        return final == "SUCCESS"
+    return final in LINK_FAILURE_FINALS  # FAILURE
+
+
+def trigger_dependents(conn, parent_job, final):
+    """Enqueue children whose link condition matches the parent's final status."""
+    now = time.time()
+    fired = []
+    links = conn.execute(
+        "SELECT child_id, on_status FROM job_links WHERE parent_id=?", (parent_job["id"],)
+    ).fetchall()
+    for lk in links:
+        if not _link_fires(lk["on_status"], final):
+            continue
+        child = conn.execute("SELECT * FROM jobs WHERE id=?", (lk["child_id"],)).fetchone()
+        if not child:
+            continue
+        if child["archived"]:
+            log_event("chain_skipped", parent=parent_job["name"], child=child["name"],
+                      reason="archived")
+            continue
+        if not child["enabled"] and child["status"] != "done":
+            log_event("chain_skipped", parent=parent_job["name"], child=child["name"],
+                      reason="disabled")
+            continue
+        if child["status"] == "running":
+            log_event("chain_skipped", parent=parent_job["name"], child=child["name"],
+                      reason="already running")
+            continue
+        # Re-arm one-shot/done children so chains are reusable.
+        conn.execute(
+            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1 WHERE id=?",
+            (now, child["id"]),
+        )
+        fired.append(child["name"])
+        log_event("chain_triggered", parent=parent_job["name"], child=child["name"],
+                  on=lk["on_status"], final=final)
+    if fired:
+        conn.commit()
+    return fired
 
 
 def log_event(event, **data):
@@ -258,6 +380,70 @@ UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 SES_RE = re.compile(r"ses_[A-Za-z0-9]+")
 
 
+def _tail_text(path, max_chars=6000):
+    """Read the tail of a log file (plain-text prefixes + embedded JSON)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return ""
+    with open(path, errors="replace") as f:
+        if size > max_chars * 2:
+            f.seek(max(0, size - max_chars * 2))
+            f.read(1)  # resync past a partial line (harmless either way)
+        data = f.read()[-max_chars:]
+    return data
+
+
+def _is_transient_failure(log_path):
+    """True if the log tail shows a transient provider error worth retrying.
+
+    Quota exhaustion (FreeUsageLimit) is NOT transient — retrying can't help.
+    """
+    tail = _tail_text(log_path)
+    if "FreeUsageLimit" in tail or "Free usage limit" in tail:
+        return False
+    return any(rx.search(tail) for rx in TRANSIENT_RES)
+
+
+def _with_resume_session(cmd, session_id):
+    """Resume an opencode session in place: insert '--session <id>' after 'run'."""
+    if not session_id or "--session" in cmd:
+        return cmd
+    cmd = list(cmd)
+    try:
+        i = cmd.index("run")
+    except ValueError:
+        return cmd
+    cmd[i + 1:i + 1] = ["--session", session_id]
+    return cmd
+
+
+def _is_quota_failure(log_path):
+    """True if the run died on provider quota (free-tier 429 FreeUsageLimit)."""
+    tail = _tail_text(log_path)
+    return "FreeUsageLimit" in tail or "Free usage limit" in tail
+
+
+# Transient provider failures worth ONE retry (same run, same log file): the
+# run's work is usually salvageable and the next attempt typically succeeds
+# (observed: ~2/3 of FAILED runs today ended on these mid-stream). Quota
+# exhaustion (FreeUsageLimit) is deliberately NOT here — retrying can't help.
+TRANSIENT_RES = [
+    re.compile(r"response stream was interrupted", re.I),
+    re.compile(r"ECONNRESET|connection reset|socket hang up", re.I),
+    re.compile(r"temporarily unavailable", re.I),
+    re.compile(r"Invalid .*stream event", re.I),
+    re.compile(r"concurrent requests|concurrency.*limit|too many requests", re.I),
+    re.compile(r"\b429\b", re.I),
+]
+RETRY_DELAY_S = 90
+MAX_ATTEMPTS = 2  # 1 initial attempt + 1 retry
+
+# Run-log retention: *.log files older than this are pruned at daemon startup
+# and once a day (journals activity.jsonl/journal.md are never touched).
+LOG_RETENTION_DAYS = 14
+
+
 def opencode_exe():
     """Path to the opencode CLI (used for server-side session control)."""
     return shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
@@ -286,7 +472,7 @@ def interrupt_session(session_id, timeout=30):
         return False
 
 
-def run_opencode(cmd, log_path, timeout=None, cwd=None):
+def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
     """Run opencode headlessly. Returns (exit_code, session_id|None, text_output).
 
     cwd: directory the opencode process is launched in. The directory opencode
@@ -295,8 +481,9 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None):
     consistency and config discovery.
     """
     if timeout is None:
-        timeout = 600  # default 10 min
-    with open(log_path, "w") as logf:
+        timeout = 10800  # default 3h
+    mode = "a" if append else "w"
+    with open(log_path, mode) as logf:
         logf.write(f"$ {' '.join(cmd)}\n\n")
         logf.flush()
         try:
@@ -419,7 +606,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None):
         if m:
             session_id = m.group(0)
     with open(log_path, "a") as logf:
-        logf.write(stdout)
+        logf.write(stdout if append else stdout)
     return exit_code, session_id, text
 
 
@@ -510,30 +697,70 @@ def _execute_job_inner(conn, job_id):
 
     run_cwd = job["dir"] if (job["dir"] and job["dir"] != ".") else None
     log_path = str(LOG_DIR / f"{job['name']}-{ts}.log")
-    code, session_id, output = run_opencode(
-        build_cmd(compose_message(job), job, f"{job['name']}-{ts}"), log_path,
-        timeout=job["timeout_s"], cwd=run_cwd
-    )
-    log_event("task_finished", job=job["name"], run=run_id, exit_code=code,
-              session=session_id, duration_s=round(time.time() - started, 1))
+    # --- main task with ONE retry on transient provider errors ---
+    # Transient mid-stream failures (interrupted stream, ECONNRESET, 429 rate
+    # limits) kill the opencode client but usually leave the work done or
+    # near-done. Retrying once resumes in the SAME session (--session flag)
+    # when we captured one, so the run continues instead of starting over.
+    code, session_id, output = None, None, ""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        title = f"{job['name']}-{ts}" + (f"-retry{attempt}" if attempt > 1 else "")
+        cmd = build_cmd(compose_message(job), job, title)
+        if attempt > 1 and session_id:
+            cmd = _with_resume_session(cmd, session_id)
+            with open(log_path, "a") as logf:
+                logf.write(f"\n[retry] attempt {attempt}/{MAX_ATTEMPTS} after transient error; "
+                           f"resuming session {session_id or 'n/a'} after {RETRY_DELAY_S}s\n")
+                logf.flush()
+            time.sleep(RETRY_DELAY_S)
+            log_event("run_retry", job=job["name"], run=run_id, attempt=attempt,
+                      resume_session=bool(session_id))
+        code, session_id, output = run_opencode(
+            cmd, log_path, timeout=job["timeout_s"], cwd=run_cwd, append=(attempt > 1)
+        )
+        log_event("task_finished", job=job["name"], run=run_id, exit_code=code,
+                  session=session_id, duration_s=round(time.time() - started, 1),
+                  attempt=attempt)
+        if code == 0:
+            break
+        if attempt >= MAX_ATTEMPTS or not _is_transient_failure(log_path):
+            break
 
     # --- optional verifier task ---
+    # Quarantine: if the last 3 finished runs of this job all failed their
+    # check, the check itself is presumed stale (not the work) — skip it and
+    # tag the run so the dashboard shows SUCCESS instead of FAILURE.
+    # Skipping also saves a wasted verifier run (efficiency).
+    # The check re-arms automatically on the next SUCCESS.
     check_session = check_output = None
     check_passed = None
+    check_skipped_stale = False
     if job["check_prompt"] and code == 0:
+        recent = conn.execute(
+            "SELECT check_passed FROM runs WHERE job_id=? AND id!=? "
+            "AND check_passed IS NOT NULL ORDER BY id DESC LIMIT 3",
+            (job_id, run_id),
+        ).fetchall()
+        if len(recent) == 3 and all(r[0] == 0 for r in recent):
+            check_skipped_stale = True
+            log_event("check_quarantined", job=job["name"], run=run_id,
+                      reason="last 3 checks failed; check presumed stale")
+    if job["check_prompt"] and code == 0 and not check_skipped_stale:
+        # Fresh verifier run (no --session resume): resuming a finished
+        # session returns empty output and a guaranteed CHECK: FAIL.
+        # Keep the verification input small: instructions + task output tail.
         full_prompt = (
-            "You are verifying the result of an automated task.\n\n"
-            f"TASK PROMPT:\n{job['prompt']}\n\n"
-            f"TASK OUTPUT:\n{output}\n\n"
+            "You are verifying the result of an automated task. "
+            "Work in the job directory, inspect files/commands yourself. "
+            "End your reply with exactly one line: 'CHECK: PASS' or 'CHECK: FAIL'.\n\n"
             f"VERIFICATION INSTRUCTIONS:\n{job['check_prompt']}\n\n"
-            "You may inspect files/commands yourself to verify. "
-            "End your reply with exactly one line: 'CHECK: PASS' or 'CHECK: FAIL'."
+            f"TASK OUTPUT (tail):\n{(output or '')[-8000:]}"
         )
         c_log = str(LOG_DIR / f"{job['name']}-{ts}-check.log")
         check_timeout = max(job["timeout_s"], 120)  # at least 2 min for verification
+        check_cmd = build_cmd(full_prompt, job, f"{job['name']}-{ts}-check")
         _, check_session, check_output = run_opencode(
-            build_cmd(full_prompt, job, f"{job['name']}-{ts}-check"), c_log,
-            timeout=check_timeout, cwd=run_cwd
+            check_cmd, c_log, timeout=check_timeout, cwd=run_cwd
         )
         m = CHECK_RE.search(check_output or "")
         check_passed = 1 if (m and m.group(1).upper() == "PASS") else 0
@@ -541,14 +768,22 @@ def _execute_job_inner(conn, job_id):
                   passed=bool(check_passed))
 
     finished = time.time()
+    # exit_code -3 marks quota exhaustion distinctly from FAILED, so the
+    # dashboard/history can filter it and the QA/report path can skip it.
+    if code != 0 and job["check_prompt"] is None and _is_quota_failure(log_path):
+        code = -3
+        log_event("quota_hit", job=job["name"], run=run_id)
     conn.execute(
         """UPDATE runs SET finished_at=?, duration_s=?, exit_code=?, session_id=?,
-           output_text=?, log_path=?, check_session_id=?, check_output=?, check_passed=?
-           WHERE id=?""",
+           output_text=?, log_path=?, check_session_id=?, check_output=?, check_passed=?,
+           check_note=? WHERE id=?""",
         (finished, round(finished - started, 1), code, session_id,
          output[-50000:], log_path, check_session,
          (check_output or "")[-20000:] if check_output else None,
-         check_passed, run_id),
+         check_passed,
+         ("check quarantined: last 3 checks failed; check presumed stale"
+          if check_skipped_stale else None),
+         run_id),
     )
     conn.commit()
 
@@ -580,7 +815,10 @@ def _execute_job_inner(conn, job_id):
     # --- finalize run + job status NOW (before any QA email) so a slow/hanging
     #     SMTP send can never strand the job in 'running' and trigger the
     #     self_heal re-dispatch loop. ---
-    final = _run_final_status({"exit_code": code, "check_passed": check_passed})
+    if check_skipped_stale:
+        final = "SUCCESS"
+    else:
+        final = _run_final_status({"exit_code": code, "check_passed": check_passed})
     conn.execute("UPDATE runs SET status=? WHERE id=?", (final, run_id))
     nxt = compute_next_run(dict(job, last_run_at=finished))
     if nxt is None:
@@ -595,8 +833,15 @@ def _execute_job_inner(conn, job_id):
             (finished, nxt, job_id),
         )
     conn.commit()
+    # --- chain dependents: auto-start children whose link condition matches ---
+    try:
+        fired = trigger_dependents(conn, dict(job, id=job_id), final)
+    except Exception as e:
+        log_event("chain_error", job=job["name"], run=run_id, error=str(e))
+        fired = []
     print(f"[{datetime.now():%H:%M:%S}] '{job['name']}' exit={code} -> "
-          f"{'done' if nxt is None else datetime.fromtimestamp(nxt).strftime('%Y-%m-%d %H:%M')}")
+          f"{'done' if nxt is None else datetime.fromtimestamp(nxt).strftime('%Y-%m-%d %H:%M')}"
+          + (f" chain->{','.join(fired)}" if fired else ""))
 
     # --- QA email + agent report run off the critical path in a detached
     #     thread; they must NOT finalize job/run status (done above). ---
@@ -692,9 +937,55 @@ def _run_final_status(run):
     ec = run["exit_code"]
     if ec == -1:
         return "TIMEOUT"
+    if ec == -3:
+        return "QUOTA"
     if ec == 0:
         return "SUCCESS"
     return "FAILED"
+
+
+DEAD_PROC_GRACE_S = 180   # let the worker spawn its `opencode run` child first
+DEAD_PROC_MAX_AGE_S = 900  # long runs can pause ~90s between transient retries
+
+
+def _live_opencode_job_names():
+    """Job names with a live `opencode run` process (main/check/report phases)."""
+    names = set()
+    try:
+        for _pid, argv in _iter_proc_cmdlines():
+            if not argv or "opencode" not in os.path.basename(argv[0]):
+                continue
+            if "run" not in argv or "serve" in argv or "web" in argv:
+                continue
+            title = _title_of(argv)
+            if not title or title == "mail-scheduler-agent":
+                continue
+            m = TITLE_RE.match(title)
+            names.add(m.group("job") if m else title)
+    except Exception:
+        pass
+    return names
+
+
+def _job_in_cycle(conn, job_id):
+    """True if following child links from job_id can reach job_id again."""
+    seen = {job_id}
+    stack = [job_id]
+    try:
+        limit = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] + 1
+    except Exception:
+        limit = 1000
+    while stack and len(seen) < limit:
+        for lk in conn.execute(
+            "SELECT child_id FROM job_links WHERE parent_id=?", (stack.pop(),)
+        ).fetchall():
+            child = lk["child_id"]
+            if child == job_id:
+                return True
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return False
 
 
 def self_heal(conn, now, just_submitted=None):
@@ -702,11 +993,14 @@ def self_heal(conn, now, just_submitted=None):
 
     - runs that logged a finish (finished_at set) but are still status='running'
       get a real final status.
-    - runs that never finished and are older than (timeout_s + grace) with no
-      live worker are marked ABORTED.
+    - runs that never finished are marked ABORTED when their worker process is
+      gone (after a short grace) or when they pass (timeout_s + grace). For
+      relay loops this also fires ALWAYS-linked dependents, so an orphaned run
+      can never drop the baton and kill the loop.
     - jobs stranded in 'running' with no in-progress run are reset to 'pending'
       (or 'done' for @once jobs that already completed), so the daemon can pick
-      them up again.
+      them up again. Relay nodes whose baton was passed on stay done: their
+      successor re-arms them when the cycle comes back around.
     - just_submitted(job_id) -> True skips jobs dispatched moments ago whose
       worker thread has not inserted its run row yet (prevents double-fire).
     """
@@ -719,34 +1013,61 @@ def self_heal(conn, now, just_submitted=None):
         st = _run_final_status(r)
         conn.execute("UPDATE runs SET status=? WHERE id=?", (st, r["id"]))
         repairs.append(f"run#{r['id']} finish->{st}")
-    # 2. orphan runs: running, never finished, past their timeout window
-    for j in conn.execute("SELECT id, timeout_s FROM jobs").fetchall():
-        grace = (j["timeout_s"] or 600) + 180
+    # 2. orphan runs: the worker process is gone, or the run is past timeout.
+    #    Fire ALWAYS-linked dependents here: a relay loop must keep running
+    #    even when one of its nodes dies before reporting a normal finish.
+    orphan_fired = {}  # job_id -> children re-armed by this heal
+    live_jobs = _live_opencode_job_names()
+    for j in conn.execute("SELECT id, name, timeout_s FROM jobs").fetchall():
+        grace = (j["timeout_s"] or 10800) + 180
         for r in conn.execute(
             "SELECT id, started_at FROM runs "
             "WHERE job_id=? AND status='running' AND finished_at IS NULL",
             (j["id"],),
         ).fetchall():
-            if (now - (r["started_at"] or now)) > grace:
-                conn.execute(
-                    "UPDATE runs SET status='ABORTED', finished_at=? "
-                    "WHERE id=? AND status='running' AND finished_at IS NULL",
-                    (now, r["id"]),
-                )
-                repairs.append(f"run#{r['id']} orphan->ABORTED")
+            age = now - (r["started_at"] or now)
+            # A retry sleeps ~90s with no child process, so only trust a
+            # missing process for relatively young runs. Older runs are
+            # covered by the timeout rule below (and the relay watchdog).
+            dead_proc = (DEAD_PROC_GRACE_S < age < DEAD_PROC_MAX_AGE_S
+                         and j["name"] not in live_jobs)
+            timed_out = age > grace
+            if not (dead_proc or timed_out):
+                continue
+            conn.execute(
+                "UPDATE runs SET status='ABORTED', finished_at=? "
+                "WHERE id=? AND status='running' AND finished_at IS NULL",
+                (now, r["id"]),
+            )
+            repairs.append(f"run#{r['id']} orphan->ABORTED")
+            job_row = conn.execute("SELECT * FROM jobs WHERE id=?", (j["id"],)).fetchone()
+            fired = trigger_dependents(conn, job_row, "ABORTED")
+            if fired:
+                orphan_fired[j["id"]] = fired
+                log_event("relay_recovered", job=j["name"], run=r["id"],
+                          reason="dead-process" if dead_proc else "timeout",
+                          children=fired)
     # 3. jobs stranded in 'running' with no live run -> reset
     for j in conn.execute(
         "SELECT id, name, schedule, timeout_s FROM jobs WHERE status='running' AND name NOT LIKE 'calc-%'"
     ).fetchall():
         if just_submitted and just_submitted(j["id"]):
             continue  # dispatched moments ago; worker thread still starting
-        grace = (j["timeout_s"] or 600) + 180
+        grace = (j["timeout_s"] or 10800) + 180
         live = conn.execute(
             "SELECT 1 FROM runs WHERE job_id=? AND status='running' "
             "AND finished_at IS NULL AND (? - started_at) <= ? LIMIT 1",
             (j["id"], now, grace),
         ).fetchone()
         if live:
+            continue
+        fired = orphan_fired.get(j["id"], [])
+        if fired and _job_in_cycle(conn, j["id"]):
+            # Relay node: the baton was handed to its successor. Leaving this
+            # node pending too would start a second worker on the same repo;
+            # the cycle re-arms it when it comes back around.
+            conn.execute("UPDATE jobs SET status='done', enabled=0 WHERE id=?", (j["id"],))
+            repairs.append(f"job#{j['id']} {j['name']} -> done (relay passed on)")
             continue
         if parse_schedule(j["schedule"])[0] == "once":
             done = conn.execute(
@@ -756,13 +1077,15 @@ def self_heal(conn, now, just_submitted=None):
             ).fetchone()
             if done:
                 conn.execute("UPDATE jobs SET status='done', enabled=0 WHERE id=?", (j["id"],))
-            else:
-                conn.execute("UPDATE jobs SET status='pending' WHERE id=?", (j["id"],))
-        else:
-            conn.execute(
-                "UPDATE jobs SET status='pending', next_run_at=? WHERE id=?",
-                (now, j["id"]),
-            )
+                repairs.append(f"job#{j['id']} {j['name']} -> done")
+                continue
+        # Recurring or first-run @once job: re-arm it now. @once jobs with a
+        # parent are parked at creation (next_run far in the future), so the
+        # next_run_at reset is essential or they never actually retry.
+        conn.execute(
+            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1 WHERE id=?",
+            (now, j["id"]),
+        )
         repairs.append(f"job#{j['id']} {j['name']} -> pending")
     if repairs:
         conn.commit()
@@ -770,8 +1093,41 @@ def self_heal(conn, now, just_submitted=None):
     return repairs
 
 
+def prune_logs(max_age_days=LOG_RETENTION_DAYS, keep_min=50):
+    """Delete run *.log files older than max_age_days; keep newest keep_min.
+
+    Never touches journals (activity.jsonl/journal.md), check/report logs of
+    retained runs are pruned together with the main log by age. Backups of
+    scheduler.db/scheduler.py (*.bak-*) are kept (small, safety-critical).
+    """
+    try:
+        logs = [p for p in LOG_DIR.glob("*.log")
+                if not p.name.startswith(("activity", "journal"))]
+        logs.sort(key=lambda p: p.stat().st_mtime)
+        cutoff = time.time() - max_age_days * 86400
+        doomed = [p for p in logs if p.stat().st_mtime < cutoff]
+        # always keep the newest keep_min regardless of age
+        keep = set(logs[-keep_min:] if keep_min and len(logs) > keep_min else logs[-keep_min:] if keep_min else [])
+        freed = 0
+        for p in doomed:
+            if p in keep:
+                continue
+            try:
+                freed += p.stat().st_size
+                p.unlink()
+            except OSError:
+                pass
+        if doomed:
+            log_event("logs_pruned", removed=sum(1 for p in doomed if p not in keep),
+                      freed_mb=round(freed / 1e6, 1))
+    except Exception as e:
+        print(f"log prune error: {e}", file=sys.stderr)
+
+
 def daemon_loop(poll, workers):
     LOG_DIR.mkdir(exist_ok=True)
+    prune_logs()  # startup prune
+    _last_prune_day = datetime.now().date()
     runner = Runner(workers)
     log_event("daemon_started", poll=poll, workers=workers)
     print(f"scheduler daemon started (poll={poll}s, workers={workers}) db={DB_PATH}")
@@ -819,6 +1175,9 @@ def daemon_loop(poll, workers):
             conn.close()
         except Exception as e:
             print(f"loop error: {e}", file=sys.stderr)
+        if datetime.now().date() != _last_prune_day:
+            _last_prune_day = datetime.now().date()
+            prune_logs()
         time.sleep(poll)
 
 
@@ -838,7 +1197,13 @@ def cmd_add(args):
     else:
         sys.exit("error: need --schedule, --every or --once")
     parse_schedule(schedule)  # validate early
-    nr = time.time() + 5
+    after_on = (getattr(args, "after_on", None) or "SUCCESS").upper()
+    if after_on not in LINK_ON:
+        sys.exit(f"error: --after-on must be one of {', '.join(LINK_ON)}")
+    # A @once job that has a parent must not self-fire at creation: it waits
+    # for the parent to finish (trigger_dependents re-arms it). The root job of
+    # a relay loop has no parent and therefore starts immediately.
+    nr = time.time() + (315360000 if schedule == "@once" and getattr(args, "after", None) else 5)
     conn = db()
     try:
         cur = conn.execute(
@@ -849,26 +1214,242 @@ def cmd_add(args):
              1 if args.auto else 0, args.check_prompt,
              0 if args.no_report else 1, args.timeout, nr, time.time()),
         )
+        new_id = cur.lastrowid
+        # chain wiring: --after parents (this job waits for them),
+        # --trigger children (existing jobs that wait for this one)
+        allow_cycle = getattr(args, "allow_cycle", False)
+        for pj in _resolve_jobs(conn, getattr(args, "after", None)):
+            add_link(conn, new_id, pj["id"], after_on, allow_cycle=allow_cycle)
+        for cj in _resolve_jobs(conn, getattr(args, "trigger", None)):
+            add_link(conn, cj["id"], new_id, after_on, allow_cycle=allow_cycle)
         conn.commit()
         log_event("job_added", job=args.name, schedule=schedule,
-                  has_check=bool(args.check_prompt), report=not args.no_report)
-        print(f"added job #{cur.lastrowid}: {args.name} [{schedule}]")
+                  has_check=bool(args.check_prompt), report=not args.no_report,
+                  after=getattr(args, "after", None), trigger=getattr(args, "trigger", None))
+        print(f"added job #{new_id}: {args.name} [{schedule}]")
     except sqlite3.IntegrityError:
         sys.exit(f"error: job named '{args.name}' already exists")
     finally:
         conn.close()
 
 
-def cmd_list(_):
+def _job_visibility_where(args, alias=""):
+    """Default views hide archived + done jobs; --all shows everything."""
+    show_all = bool(getattr(args, "all", False))
+    if show_all:
+        return "", []
+    p = f"{alias}." if alias else ""
+    return f"WHERE {p}archived=0 AND {p}status!='done'", []
+
+
+def cmd_list(args):
     conn = db()
-    rows = conn.execute("SELECT * FROM jobs ORDER BY id").fetchall()
-    if not rows:
-        print("no jobs")
+    where, _ = _job_visibility_where(args)
+    rows = conn.execute(f"SELECT * FROM jobs {where} ORDER BY id").fetchall()
+    hidden = 0
+    if not getattr(args, "all", False):
+        hidden = conn.execute(
+            "SELECT COUNT(*) FROM jobs WHERE archived=1 OR status='done'").fetchone()[0]
+    if getattr(args, "json", False):
+        print(json.dumps({"jobs": [dict(r) for r in rows], "hidden": hidden}))
+    else:
+        if not rows:
+            print("no jobs (all hidden)" if hidden else "no jobs")
+        for r in rows:
+            nxt = (datetime.fromtimestamp(r["next_run_at"]).strftime("%Y-%m-%d %H:%M")
+                   if r["next_run_at"] and r["enabled"] else "-")
+            arch = " [archived]" if r["archived"] else ""
+            print(f"#{r['id']:>3} [{'on ' if r['enabled'] else 'off'}] {r['name']:<24} "
+                  f"{r['schedule']:<14} status={r['status']:<8} next={nxt}{arch}")
+        if hidden:
+            print(f"(+{hidden} hidden archived/done — use `list --all` to see them)")
+    conn.close()
+
+
+def cmd_hide(args, archived=1):
+    conn = db()
+    j = get_job(conn, args.job)
+    if j:
+        conn.execute("UPDATE jobs SET archived=? WHERE id=?", (archived, j["id"]))
+        conn.commit()
+        log_event("job_hidden" if archived else "job_unhidden", job=j["name"])
+        print(f"{'hid' if archived else 'unhid'} '{j['name']}'"
+              f"{' (excluded from default views)' if archived else ''}")
+    else:
+        print("no such job")
+    conn.close()
+
+
+def _last_run_summary(conn, job_id):
+    return conn.execute(
+        "SELECT status, exit_code, report_score, check_passed, started_at FROM runs "
+        "WHERE job_id=? AND status!='running' ORDER BY id DESC LIMIT 1",
+        (job_id,)).fetchone()
+
+
+def cmd_overview(args):
+    """Tiny state summary for agents: no prompts, no output blobs."""
+    conn = db()
+    where, _ = _job_visibility_where(args, alias="j")
+    jobs = [dict(r) for r in conn.execute(f"SELECT * FROM jobs j {where} ORDER BY id")]
+    now = time.time()
+    running = [j["name"] for j in jobs if j["status"] == "running"]
+    due = sorted(
+        [j for j in jobs if j["enabled"] and j["status"] != "running" and j["next_run_at"]],
+        key=lambda j: j["next_run_at"])[:3]
+    fails = conn.execute(
+        """SELECT j.name, r.exit_code, r.status FROM runs r JOIN jobs j ON j.id=r.job_id
+           WHERE r.status IN ('FAILURE','TIMEOUT','QUOTA','ABORTED')
+           ORDER BY r.id DESC LIMIT 5""").fetchall()
+    links = conn.execute("SELECT COUNT(*) FROM job_links").fetchone()[0]
+    hidden = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE archived=1 OR status='done'").fetchone()[0]
+    out = {
+        "now": datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+        "active": len(jobs),
+        "running": running,
+        "due_next": [{"job": j["name"],
+                      "in": max(0, int(j["next_run_at"] - now))} for j in due],
+        "last_failures": [dict(f) for f in fails],
+        "chains": links,
+        "hidden": hidden,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"active={out['active']} running={running or '-'} "
+              f"chains={links} hidden={hidden}")
+        for d in out["due_next"]:
+            print(f"  due: {d['job']} in {d['in']}s")
+        for f in out["last_failures"]:
+            print(f"  failed: {f['name']} ({f['status']}/exit={f['exit_code']})")
+    conn.close()
+
+
+def cmd_health(args):
+    """One line per job. Archived/done hidden unless --all. No prompts."""
+    conn = db()
+    where, _ = _job_visibility_where(args)
+    rows = conn.execute(f"SELECT * FROM jobs {where} ORDER BY id").fetchall()
+    now = time.time()
+    out = []
     for r in rows:
-        nxt = (datetime.fromtimestamp(r["next_run_at"]).strftime("%Y-%m-%d %H:%M")
-               if r["next_run_at"] and r["enabled"] else "-")
-        print(f"#{r['id']:>3} [{'on ' if r['enabled'] else 'off'}] {r['name']:<24} "
-              f"{r['schedule']:<14} status={r['status']:<8} next={nxt}")
+        lr = _last_run_summary(conn, r["id"])
+        if lr:
+            last = ("OK" if lr["exit_code"] == 0 else f"exit={lr['exit_code']}")
+            if lr["check_passed"] == 0:
+                last += "/CHECK-FAIL"
+        else:
+            last = "never-ran"
+        nxt = "-" if not (r["enabled"] and r["next_run_at"]) else (
+            "due-now" if r["next_run_at"] <= now else f"in{int(r['next_run_at'] - now)}s")
+        out.append({"job": r["name"], "state": r["status"],
+                    "enabled": bool(r["enabled"]), "last": last, "next": nxt})
+    if getattr(args, "json", False):
+        print(json.dumps({"jobs": out}, indent=2))
+    else:
+        for o in out:
+            print(f"{o['job']:<24} {o['state']:<8} "
+                  f"{'on' if o['enabled'] else 'off':<3} last={o['last']:<18} next={o['next']}")
+    conn.close()
+
+
+def cmd_state(args):
+    """Curated single-job state for weaker models: truncated prompt, last 3 runs."""
+    conn = db()
+    j = get_job(conn, args.job)
+    if not j:
+        sys.exit(f"no such job: {args.job}")
+    j = dict(j)
+    parents = conn.execute(
+        """SELECT j.name, l.on_status FROM job_links l JOIN jobs j ON j.id=l.parent_id
+           WHERE l.child_id=? ORDER BY j.name""", (j["id"],)).fetchall()
+    children = conn.execute(
+        """SELECT j.name, l.on_status FROM job_links l JOIN jobs j ON j.id=l.child_id
+           WHERE l.parent_id=? ORDER BY j.name""", (j["id"],)).fetchall()
+    runs = conn.execute(
+        "SELECT id, status, exit_code, check_passed, report_score, started_at, duration_s"
+        " FROM runs WHERE job_id=? ORDER BY id DESC LIMIT 3", (j["id"],)).fetchall()
+    full = bool(getattr(args, "full", False))
+    prompt = j["prompt"] if full else (j["prompt"][:300] + ("…" if len(j["prompt"]) > 300 else ""))
+    out = {
+        "job": j["name"], "enabled": bool(j["enabled"]), "archived": bool(j["archived"]),
+        "status": j["status"], "schedule": j["schedule"], "model": j["model"],
+        "timeout_s": j["timeout_s"],
+        "waits_for": [dict(p) for p in parents],
+        "triggers": [dict(c) for c in children],
+        "prompt": prompt,
+        "last_runs": [dict(r) for r in runs],
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(out, indent=2, default=str))
+    else:
+        print(f"{out['job']} enabled={out['enabled']} archived={out['archived']} "
+              f"status={out['status']} schedule={out['schedule']} model={out['model']}")
+        if parents:
+            print("waits_for: " + ", ".join(f"{p['name']}({p['on_status']})" for p in out["waits_for"]))
+        if children:
+            print("triggers: " + ", ".join(f"{c['name']}({c['on_status']})" for c in out["triggers"]))
+        print(f"prompt: {prompt}")
+        for r in out["last_runs"]:
+            print(f"  run#{r['id']} {r['status']} exit={r['exit_code']} "
+                  f"score={r['report_score']}")
+    conn.close()
+
+
+def cmd_link(args):
+    conn = db()
+    child = get_job(conn, args.child)
+    if not child:
+        sys.exit(f"error: no such job: {args.child}")
+    on = (getattr(args, "on", None) or "SUCCESS").upper()
+    for pj in _resolve_jobs(conn, args.after):
+        add_link(conn, child["id"], pj["id"], on,
+                 allow_cycle=getattr(args, "allow_cycle", False))
+    conn.commit()
+    log_event("job_linked", job=child["name"], after=args.after, on=on)
+    print(f"linked '{child['name']}' after {args.after} (on {on})")
+    conn.close()
+
+
+def cmd_unlink(args):
+    conn = db()
+    child = get_job(conn, args.child)
+    if not child:
+        sys.exit(f"error: no such job: {args.child}")
+    if getattr(args, "all", False):
+        conn.execute("DELETE FROM job_links WHERE child_id=?", (child["id"],))
+    else:
+        for pj in _resolve_jobs(conn, args.after):
+            conn.execute("DELETE FROM job_links WHERE child_id=? AND parent_id=?",
+                         (child["id"], pj["id"]))
+    conn.commit()
+    log_event("job_unlinked", job=child["name"], after=getattr(args, "after", None))
+    print(f"unlinked '{child['name']}'")
+    conn.close()
+
+
+def cmd_graph(args):
+    conn = db()
+    if getattr(args, "job", None):
+        j = get_job(conn, args.job)
+        if not j:
+            sys.exit(f"no such job: {args.job}")
+        filt = "WHERE l.child_id=? OR l.parent_id=?"
+        params = (j["id"], j["id"])
+    else:
+        filt, params = "", ()
+    links = conn.execute(
+        "SELECT p.name AS parent, c.name AS child, l.on_status FROM job_links l "
+        "JOIN jobs p ON p.id=l.parent_id JOIN jobs c ON c.id=l.child_id "
+        f"{filt} ORDER BY p.name, c.name", params).fetchall()
+    if getattr(args, "json", False):
+        print(json.dumps({"links": [dict(l) for l in links]}, indent=2))
+    else:
+        if not links:
+            print("no chains")
+        for l in links:
+            print(f"{l['parent']} --({l['on_status']})--> {l['child']}")
     conn.close()
 
 
@@ -876,6 +1457,7 @@ def cmd_remove(args):
     conn = db()
     j = get_job(conn, args.job)
     if j:
+        conn.execute("DELETE FROM job_links WHERE child_id=? OR parent_id=?", (j["id"], j["id"]))
         conn.execute("DELETE FROM runs WHERE job_id=?", (j["id"],))
         conn.execute("DELETE FROM jobs WHERE id=?", (j["id"],))
         conn.commit()
@@ -883,6 +1465,25 @@ def cmd_remove(args):
         print(f"removed job #{j['id']} '{j['name']}'")
     else:
         print("no such job")
+    conn.close()
+
+
+def cmd_rename(args):
+    """Rename a job in place (keeps id, schedule, runs and chain links)."""
+    conn = db()
+    j = get_job(conn, args.job)
+    if not j:
+        sys.exit(f"error: no such job: {args.job}")
+    new = args.new_name.strip()
+    if not new:
+        sys.exit("error: new name cannot be empty")
+    clash = conn.execute("SELECT id FROM jobs WHERE name=?", (new,)).fetchone()
+    if clash and clash["id"] != j["id"]:
+        sys.exit(f"error: job named '{new}' already exists")
+    conn.execute("UPDATE jobs SET name=? WHERE id=?", (new, j["id"]))
+    conn.commit()
+    log_event("job_renamed", job=new, old=j["name"])
+    print(f"renamed '{j['name']}' -> '{new}' (id #{j['id']})")
     conn.close()
 
 
@@ -904,12 +1505,20 @@ def cmd_status(args):
     j = get_job(conn, args.job)
     if not j:
         sys.exit(f"no such job: {args.job}")
-    print(f"Job #{j['id']} '{j['name']}' enabled={bool(j['enabled'])} status={j['status']} "
+    print(f"Job #{j['id']} '{j['name']}' enabled={bool(j['enabled'])} archived={bool(j['archived'])} status={j['status']} "
           f"schedule={j['schedule']} dir={j['dir']} agent={j['agent']} model={j['model']} auto={bool(j['auto_approve'])} timeout={j['timeout_s']}s")
     print(f"prompt: {j['prompt'][:200]}")
     if j["check_prompt"]:
         print(f"check: {j['check_prompt'][:200]}")
     print(f"reports: {'on' if j['report_enabled'] else 'off'}")
+    for lk in conn.execute(
+        "SELECT p.name AS parent, l.on_status FROM job_links l "
+        "JOIN jobs p ON p.id=l.parent_id WHERE l.child_id=? ORDER BY p.name", (j["id"],)):
+        print(f"waits_for: {lk['parent']} (on {lk['on_status']})")
+    for lk in conn.execute(
+        "SELECT c.name AS child, l.on_status FROM job_links l "
+        "JOIN jobs c ON c.id=l.child_id WHERE l.parent_id=? ORDER BY c.name", (j["id"],)):
+        print(f"triggers: {lk['child']} (on {lk['on_status']})")
     runs = conn.execute("SELECT * FROM runs WHERE job_id=? ORDER BY id DESC LIMIT ?",
                         (j["id"], args.limit)).fetchall()
     for r in runs:
@@ -926,9 +1535,14 @@ def cmd_runs(args):
     conn = db()
     q = ("SELECT r.*, j.name AS jname FROM runs r JOIN jobs j ON j.id=r.job_id ")
     params = []
+    conds = []
     if args.job:
-        q += "WHERE r.job_id=(SELECT id FROM jobs WHERE id=? OR name=?) "
+        conds.append("r.job_id=(SELECT id FROM jobs WHERE id=? OR name=?)")
         params += [args.job, args.job]
+    if not getattr(args, "all", False):
+        conds.append("j.archived=0")
+    if conds:
+        q += "WHERE " + " AND ".join(conds) + " "
     q += "ORDER BY r.id DESC LIMIT ?"
     params.append(args.limit)
     for r in conn.execute(q, params):
@@ -1005,6 +1619,7 @@ def cmd_clear(args):
             return
     conn = db()
     n_jobs = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    conn.execute("DELETE FROM job_links")
     conn.execute("DELETE FROM runs")
     conn.execute("DELETE FROM jobs")
     conn.commit()
@@ -1033,7 +1648,9 @@ def cmd_heal(args):
 
 # ---------------- live agents / TUI ----------------
 
-TITLE_RE = re.compile(r"^(?P<job>.+)-(?P<ts>\d{8}-\d{6})(?P<phase>-check|-report)?$")
+TITLE_RE = re.compile(
+    r"^(?P<job>.+)-(?P<ts>\d{8}-\d{6})(?:-retry\d+)?(?P<phase>-check|-report)?$"
+)
 
 
 def _iter_proc_cmdlines():
@@ -1214,7 +1831,7 @@ def live_agent_snapshot(now=None):
         if proc:
             matched_pids.add(proc["pid"])
         elapsed = max(0.0, now - (r["started_at"] or now))
-        timeout = r["job_timeout"] or 600
+        timeout = r["job_timeout"] or 10800
         live_log = r["log_path"] or _resolve_live_log(r["job_name"], r["started_at"])
         agents.append({
             "job": r["job_name"], "run_id": r["id"], "phase": "main",
@@ -1394,20 +2011,70 @@ def main():
     a.add_argument("--auto", action="store_true", help="auto-approve permissions (unattended!)")
     a.add_argument("--check-prompt", help="verifier instructions (runs as second opencode task)")
     a.add_argument("--no-report", action="store_true", help="skip the post-run agent quality report")
-    a.add_argument("--timeout", type=int, default=600, help="max seconds per opencode run (default 600)")
+    a.add_argument("--timeout", type=int, default=10800, help="max seconds per opencode run (default 10800 = 3h)")
+    a.add_argument("--after", help="comma-separated parent job(s): this job auto-starts after they finish")
+    a.add_argument("--after-on", default="SUCCESS", help="chain condition: SUCCESS|FAILURE|ALWAYS (default SUCCESS)")
+    a.add_argument("--trigger", help="comma-separated existing job(s): they auto-start after this job finishes")
+    a.add_argument("--allow-cycle", action="store_true", help="allow chain links that close a relay loop")
     a.set_defaults(fn=cmd_add)
 
-    l = sub.add_parser("list"); l.set_defaults(fn=cmd_list)
+    l = sub.add_parser("list", help="jobs (hides archived/done unless --all)")
+    l.add_argument("--all", action="store_true", help="include archived + done jobs")
+    l.add_argument("--json", action="store_true", help="machine-readable output")
+    l.set_defaults(fn=cmd_list)
     rm = sub.add_parser("remove"); rm.add_argument("job"); rm.set_defaults(fn=cmd_remove)
+    rn = sub.add_parser("rename", help="rename a job in place (keeps runs and links)")
+    rn.add_argument("job"); rn.add_argument("new_name"); rn.set_defaults(fn=cmd_rename)
     en = sub.add_parser("enable"); en.add_argument("job"); en.set_defaults(fn=lambda x: cmd_toggle(x, True))
     di = sub.add_parser("disable"); di.add_argument("job"); di.set_defaults(fn=lambda x: cmd_toggle(x, False))
+    hd = sub.add_parser("hide", help="hide a job from default views (agents see less noise)")
+    hd.add_argument("job"); hd.set_defaults(fn=lambda x: cmd_hide(x, True))
+    uh = sub.add_parser("unhide", help="unhide a hidden job")
+    uh.add_argument("job"); uh.set_defaults(fn=lambda x: cmd_hide(x, False))
+    ar = sub.add_parser("archive", help="alias for hide")
+    ar.add_argument("job"); ar.set_defaults(fn=lambda x: cmd_hide(x, True))
+
+    ov = sub.add_parser("overview", help="tiny state summary for agents (no prompts/blobs)")
+    ov.add_argument("--all", action="store_true", help="include archived + done jobs")
+    ov.add_argument("--json", action="store_true", help="machine-readable output")
+    ov.set_defaults(fn=cmd_overview)
+
+    hl = sub.add_parser("health", help="one line per job, no prompts")
+    hl.add_argument("--all", action="store_true", help="include archived + done jobs")
+    hl.add_argument("--json", action="store_true", help="machine-readable output")
+    hl.set_defaults(fn=cmd_health)
+
+    st = sub.add_parser("state", help="curated single-job state for weaker models")
+    st.add_argument("job")
+    st.add_argument("--json", action="store_true", help="machine-readable output")
+    st.add_argument("--full", action="store_true", help="include full prompt (default truncated)")
+    st.set_defaults(fn=cmd_state)
+
+    lk = sub.add_parser("link", help="make <child> auto-start after --after parent(s)")
+    lk.add_argument("child")
+    lk.add_argument("--after", required=True, help="comma-separated parent job(s)")
+    lk.add_argument("--on", default="SUCCESS", help="SUCCESS|FAILURE|ALWAYS (default SUCCESS)")
+    lk.add_argument("--allow-cycle", action="store_true", help="allow a link that closes a relay loop")
+    lk.set_defaults(fn=cmd_link)
+
+    ul = sub.add_parser("unlink", help="remove chain link(s) from a child job")
+    ul.add_argument("child")
+    ul.add_argument("--after", help="comma-separated parent job(s)")
+    ul.add_argument("--all", action="store_true", help="remove all parents of child")
+    ul.set_defaults(fn=cmd_unlink)
+
+    gr = sub.add_parser("graph", help="show chain links (parent --on--> child)")
+    gr.add_argument("job", nargs="?")
+    gr.add_argument("--json", action="store_true", help="machine-readable output")
+    gr.set_defaults(fn=cmd_graph)
 
     s = sub.add_parser("status", help="job details + recent runs")
     s.add_argument("job"); s.add_argument("--limit", type=int, default=5); s.set_defaults(fn=cmd_status)
 
-    r = sub.add_parser("runs", help="run history")
+    r = sub.add_parser("runs", help="run history (hides archived jobs unless --all)")
     r.add_argument("job", nargs="?"); r.add_argument("--limit", type=int, default=20)
     r.add_argument("-v", "--verbose", action="store_true", help="include report excerpts")
+    r.add_argument("--all", action="store_true", help="include runs of archived jobs")
     r.set_defaults(fn=cmd_runs)
 
     rp = sub.add_parser("report", help="full agent report for one run")

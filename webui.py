@@ -34,10 +34,13 @@ def sched(*args):
 
 # ----------------------------- API -----------------------------
 
-def api_jobs():
+def api_jobs(show_all=False):
     conn = db()
-    jobs = [dict(r) for r in conn.execute(
-        "SELECT * FROM jobs ORDER BY enabled DESC, next_run_at")]
+    q = "SELECT * FROM jobs"
+    if not show_all:
+        q += " WHERE archived=0 AND status!='done'"
+    q += " ORDER BY enabled DESC, next_run_at"
+    jobs = [dict(r) for r in conn.execute(q)]
     now = time.time()
     for j in jobs:
         j["running"] = j["status"] == "running"
@@ -74,6 +77,17 @@ def api_runs(job_id=None, limit=100):
         runs.append(d)
     conn.close()
     return {"runs": runs}
+
+
+def api_agents():
+    """Live deployed agents: reuse scheduler.py's snapshot logic."""
+    r = subprocess.run([sys.executable, SCHED, "agents", "--json"],
+                       capture_output=True, text=True, timeout=30)
+    try:
+        return json.loads(r.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"error": (r.stdout or "") + (r.stderr or ""), "counts": {"total": 0},
+                "agents": [], "daemon": None}
 
 
 def api_report(run_id):
@@ -138,10 +152,11 @@ def ts(iso_or_real):
 
 
 ROUTES_GET = {
-    "jobs": lambda q: api_jobs(),
+    "jobs": lambda q: api_jobs(show_all=q.get("all", [""])[0] == "1"),
     "runs": lambda q: api_runs(q.get("job_id")),
     "report": lambda q: api_report(int(q["id"][0])),
     "journal": lambda q: api_journal(),
+    "agents": lambda q: api_agents(),
 }
 ACTIONS = {"enable", "disable", "remove", "run-now"}
 
@@ -288,6 +303,7 @@ pre{background:#0d1119;border:1px solid var(--line);border-radius:10px;padding:1
 <main>
 <div class="nav">
 <button class="on" data-v="jobs" onclick="setView(this,'jobs')">Tasks</button>
+<button data-v="agents" onclick="setView(this,'agents')">Live Agents <span id="agentCount" class="pill run" style="margin-left:4px">0</span></button>
 <button data-v="runs" onclick="setView(this,'runs')">Run History</button>
 <button data-v="journal" onclick="setView(this,'journal')">Activity</button>
 </div>
@@ -297,6 +313,13 @@ pre{background:#0d1119;border:1px solid var(--line);border-radius:10px;padding:1
 <div class="card"><table><thead><tr>
 <th>Task</th><th>Schedule</th><th>Status</th><th>Last Run</th><th>Next Run</th><th>Last Result</th><th></th>
 </tr></thead><tbody id="jobsBody"></tbody></table></div>
+</section>
+
+<section id="v-agents" class="view">
+<div class="stats" id="agentStats"></div>
+<div class="card"><table><thead><tr>
+<th>Task</th><th>Run</th><th>Phase</th><th>Elapsed</th><th>Time left</th><th>PID</th><th>CPU</th><th>Mem</th><th>Log</th>
+</tr></thead><tbody id="agentsBody"></tbody></table></div>
 </section>
 
 <section id="v-runs" class="view">
@@ -325,7 +348,7 @@ function act(name,a){return api('jobs/'+encodeURIComponent(name)+'/'+a,{method:'
 function setView(btn,v){
  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b===btn));
  document.querySelectorAll('.view').forEach(x=>x.classList.toggle('on',x.id==='v-'+v));
- if(v==='runs')loadRuns();if(v==='journal')loadJournal();
+ if(v==='runs')loadRuns();if(v==='journal')loadJournal();if(v==='agents')loadAgents();
 }
 
 function pill(status){
@@ -363,7 +386,45 @@ function render(){
  }).join('')||'<tr><td colspan="7" class="dim" style="text-align:center;padding:40px">No tasks yet</td></tr>';
 }
 
-async function refresh(){const d=await api('jobs');jobs=d.jobs;render();}
+async function refresh(){
+ const d=await api('jobs');jobs=d.jobs;render();
+ // keep the live-agent badge fresh even on the Tasks tab
+ try{const a=await api('agents');
+  const n=a.counts?a.counts.total:0;
+  $('#agentCount').textContent=n;
+  if(document.querySelector('#v-agents.on'))renderAgents(a);
+ }catch(e){}
+}
+async function loadAgents(){renderAgents(await api('agents'))}
+function fmtDur(s){s=Math.max(0,Math.round(s||0));
+ if(s<90)return s+'s';if(s<5400)return Math.floor(s/60)+'m'+String(s%60).padStart(2,'0');
+ const h=Math.floor(s/3600);if(h<48)return h+'h'+String(Math.floor(s%3600/60)).padStart(2,'0');
+ return Math.floor(s/86400)+'d'+String(h%24).padStart(2,'0')+'h'}
+function renderAgents(a){
+ const n=a.counts?a.counts.total:0;
+ $('#agentCount').textContent=n;
+ const c=a.counts||{};
+ $('#agentStats').innerHTML=[
+  ['Deployed now',n],['Main tasks',c.main||0],['Verifiers',c.check||0],
+  ['Reporters',c.report||0],
+  ['Daemon',a.daemon?('pid '+a.daemon.pid):'DOWN']
+ ].map(([l,v])=>`<div class="stat"><div class="n">${v}</div><div class="l">${l}</div></div>`).join('');
+ $('#agentsBody').innerHTML=(a.agents||[]).map(g=>{
+  const mem=g.mem_kb?Math.round(g.mem_kb/1024)+'M':'—';
+  const log=g.log_path?esc(g.log_path.split('/').pop()):'—';
+  return `<tr>
+   <td><div class="name" onclick="showJob(${jobs.find(j=>j.name===g.job)?.id||''})">${esc(g.job)}</div>
+       <div class="dim mono" style="font-size:11px">${g.agent?esc('agent='+g.agent)+' ':''}${g.model?esc(String(g.model).split('/').pop()):''}</div></td>
+   <td class="mono">#${g.run_id}</td>
+   <td>${g.phase==='main'?pill('running'):`<span class="pill warnp">${esc(g.phase)}</span>`}</td>
+   <td class="mono">${fmtDur(g.elapsed_s)}</td>
+   <td class="mono dim">${fmtDur(g.remaining_s)}</td>
+   <td class="mono">${g.pid||'<span class="dim">no-proc!</span>'}</td>
+   <td class="mono">${g.pcpu?g.pcpu+'%':'—'}</td>
+   <td class="mono">${mem}</td>
+   <td class="mono dim" style="font-size:11px">${log}</td></tr>`;
+ }).join('')||'<tr><td colspan="9" class="dim" style="text-align:center;padding:40px">No agents deployed — nothing is running</td></tr>';
+}
 function delJob(n){if(!confirm('Delete task "'+n+'"?'))return;act(n,'remove').then(r=>{toast(r.out||'Deleted');refresh()})}
 
 function openModal(html){$('#modal').innerHTML=html;$('#mbg').classList.add('open')}
@@ -388,7 +449,7 @@ function openAdd(){
     <input id="f-every" placeholder="30m / 2h / 1d" value="30m"></div>
  </div>
  <div class="grid2">
-  <div><label>Timeout (seconds)</label><input id="f-timeout" type="number" value="600"></div>
+  <div><label>Timeout (seconds)</label><input id="f-timeout" type="number" value="10800"></div>
   <div><label>&nbsp;</label><label style="display:flex;gap:8px;align-items:center;color:var(--txt)">
    <input type="checkbox" id="f-auto" checked style="width:auto"> Auto-approve tools (--auto)</label></div>
  </div>
@@ -403,7 +464,7 @@ function setKind(k){kind=k;for(const x of['cron','every','once']){$('#k-'+x)?.cl
 async function createJob(){
  const name=$('#f-name').value.trim(),prompt=$('#f-prompt').value.trim();
  if(!name||!prompt)return toast('Name and prompt are required');
- let b={name,prompt,kind,auto:$('#f-auto').checked,timeout:+$('#f-timeout').value||600,
+ let b={name,prompt,kind,auto:$('#f-auto').checked,timeout:+$('#f-timeout').value||10800,
         check_prompt:$('#f-check').value};
  if(kind==='cron')b.schedule=$('#f-cron').value.trim();
  else if(kind==='every')b.every=$('#f-every').value.trim();
