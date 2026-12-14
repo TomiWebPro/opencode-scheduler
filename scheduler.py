@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """opencode task scheduler.
 
-Schedules prompts to be run headlessly via `opencode run`, records results
+Schedules prompts to be run headlessly via OpenCode or Codex, records results
 (session id, output, exit code) in SQLite, optionally runs a verifier task
 and always generates an agent quality report after each run. Everything is
 journalled to logs/activity.jsonl.
@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     schedule TEXT NOT NULL,
     agent TEXT,
     model TEXT,
+    backend TEXT NOT NULL DEFAULT 'opencode',
     auto_approve INTEGER NOT NULL DEFAULT 0,
     check_prompt TEXT,
     report_enabled INTEGER NOT NULL DEFAULT 1,
@@ -115,10 +116,15 @@ def ensure_schema():
         conn.execute("SELECT archived FROM jobs LIMIT 1")
     except sqlite3.OperationalError:
         conn.execute("ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+    # Serialize the backend migration across CLI and daemon startups.
+    conn.execute("BEGIN IMMEDIATE")
+    if "backend" not in {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}:
+        conn.execute("ALTER TABLE jobs ADD COLUMN backend TEXT NOT NULL DEFAULT 'opencode'")
     conn.commit()
     conn.close()
 
 
+BACKENDS = ("opencode", "codex")
 LINK_ON = ("SUCCESS", "FAILURE", "ALWAYS")
 # run finals that count as FAILURE for chain links (SUCCESS is exact match)
 LINK_FAILURE_FINALS = ("FAILURE", "TIMEOUT", "QUOTA", "ABORTED")
@@ -332,9 +338,31 @@ def compute_next_run(job_row):
     return t
 
 
-# ---------------- opencode execution ----------------
+# ---------------- agent execution ----------------
 
 def build_cmd(message, job, title):
+    if job["backend"] == "codex":
+        sandbox = "workspace-write" if job["auto_approve"] else "read-only"
+        # Model may carry a reasoning-effort suffix, e.g.
+        # "gpt-6.2-sol:medium" or "gpt-6.2-sol:xhigh". Split it into
+        # --model + -c model_reasoning_effort=<effort>.
+        raw_model = (job["model"] or "").strip()
+        effort = None
+        model = raw_model
+        if ":" in raw_model:
+            model, _, effort = raw_model.partition(":")
+            model, effort = model.strip(), effort.strip().lower()
+        cmd = ["codex"]
+        if effort:
+            cmd += ["-c", f"model_reasoning_effort={effort}"]
+        cmd += ["--ask-for-approval", "never", "exec", "--json",
+                "--sandbox", sandbox, "--skip-git-repo-check"]
+        if job["auto_approve"]:
+            # YOLO: let the Codex agent run anything (commands + writes).
+            cmd += ["--dangerously-bypass-approvals-and-sandbox"]
+        if model:
+            cmd += ["--model", model]
+        return [*cmd, "--", message]
     # opencode run (v2.x) has NO --dir flag. The working directory is selected
     # with a LEADING POSITIONAL:  `opencode run [flags] [<dir>] <message>`
     #   - no dir   -> the single positional is the message
@@ -472,8 +500,8 @@ def interrupt_session(session_id, timeout=30):
         return False
 
 
-def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
-    """Run opencode headlessly. Returns (exit_code, session_id|None, text_output).
+def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
+    """Run an agent headlessly. Returns (exit_code, session_id|None, text_output).
 
     cwd: directory the opencode process is launched in. The directory opencode
     actually operates in is selected by the leading directory positional that
@@ -482,13 +510,18 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
     """
     if timeout is None:
         timeout = 10800  # default 3h
+    codex = cmd[0] == "codex"
+    env = None
+    if codex:
+        env = {**os.environ, "SCHEDULER_CODEX_TITLE": Path(log_path).stem}
     mode = "a" if append else "w"
     with open(log_path, mode) as logf:
         logf.write(f"$ {' '.join(cmd)}\n\n")
         logf.flush()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logf, text=True, cwd=cwd,
-                                      start_new_session=True)
+                                      start_new_session=True, env=env,
+                                      stdin=subprocess.DEVNULL if codex else None)
             # Drain stdout on a reader thread so the live session ID is known
             # BEFORE the run ends — it is needed to abort the server-side
             # session on timeout (below). `communicate()` only yields output
@@ -500,7 +533,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
                 try:
                     for line in iter(proc.stdout.readline, ""):
                         chunks.append(line)
-                        if "sid" not in live:
+                        if not codex and "sid" not in live:
                             m = SES_RE.search(line)
                             if m:
                                 live["sid"] = m.group(0)
@@ -523,7 +556,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
                 # unsupervised for hours (observed 2026-10-11: timed-out runs
                 # still active 1-4h after their timeout).
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except Exception:
                     pass
                 sid = live.get("sid")
@@ -535,7 +568,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
                     proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                        os.killpg(proc.pid, signal.SIGKILL)
                     except Exception:
                         pass
                     try:
@@ -545,7 +578,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
                 exit_code = -1
             except Exception:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    os.killpg(proc.pid, signal.SIGKILL)
                 except Exception:
                     try:
                         proc.kill()
@@ -556,15 +589,13 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
                 keep_partial = False
                 stdout = ""
                 exit_code = -2
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
             drainer.join(timeout=10)
+            if not drainer.is_alive():
+                proc.stdout.close()
             if keep_partial:
                 stdout = "".join(chunks)
         except Exception as e:
-            # failed to start process
+            logf.write(f"\n[launch error] {e}\n")
             stdout = ""
             exit_code = -2
     session_id = None
@@ -581,6 +612,17 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
         try:
             ev = json.loads(line)
         except Exception:
+            continue
+        if codex:
+            event_type = ev.get("type")
+            if event_type == "thread.started":
+                session_id = ev.get("thread_id")
+            elif event_type == "item.completed":
+                item = ev.get("item", {})
+                if item.get("type") == "agent_message" and item.get("text"):
+                    text_parts.append(item["text"])
+            elif event_type == "turn.failed" and exit_code == 0:
+                exit_code = 1
             continue
         props = ev.get("properties", {})
         sid = ev.get("sessionID") or props.get("sessionID")
@@ -601,7 +643,7 @@ def run_opencode(cmd, log_path, timeout=None, cwd=None, append=False):
 
     text = "\n\n".join(text_parts).strip() or stdout.strip()
 
-    if not session_id:
+    if not codex and not session_id:
         m = UUID_RE.search(stdout)
         if m:
             session_id = m.group(0)
@@ -631,7 +673,7 @@ VERDICT_RE = re.compile(r"VERDICT:\s*(SUCCESS|PARTIAL|FAILURE)", re.IGNORECASE)
 
 
 def generate_report(conn, job, run_row, ts):
-    """Third opencode call: agent reviews the finished task and scores it."""
+    """Post-run call: agent reviews the finished task and scores it."""
     check_section = ""
     if run_row["check_passed"] is not None:
         check_section = (
@@ -646,7 +688,7 @@ def generate_report(conn, job, run_row, ts):
     run_cwd = job["dir"] if (job["dir"] and job["dir"] != ".") else None
     log_path = str(LOG_DIR / f"{job['name']}-{ts}-report.log")
     report_timeout = max(job["timeout_s"], 120)  # at least 2 min for QA
-    code, session_id, text = run_opencode(
+    code, session_id, text = run_agent(
         build_cmd(prompt, fake_job, f"{job['name']}-{ts}-report"), log_path,
         timeout=report_timeout, cwd=run_cwd
     )
@@ -703,7 +745,9 @@ def _execute_job_inner(conn, job_id):
     # near-done. Retrying once resumes in the SAME session (--session flag)
     # when we captured one, so the run continues instead of starting over.
     code, session_id, output = None, None, ""
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    attempt_limit = 1 if job["backend"] == "codex" else MAX_ATTEMPTS
+    # Codex handles transport retries itself. Avoid replaying an entire task.
+    for attempt in range(1, attempt_limit + 1):
         title = f"{job['name']}-{ts}" + (f"-retry{attempt}" if attempt > 1 else "")
         cmd = build_cmd(compose_message(job), job, title)
         if attempt > 1 and session_id:
@@ -715,7 +759,7 @@ def _execute_job_inner(conn, job_id):
             time.sleep(RETRY_DELAY_S)
             log_event("run_retry", job=job["name"], run=run_id, attempt=attempt,
                       resume_session=bool(session_id))
-        code, session_id, output = run_opencode(
+        code, session_id, output = run_agent(
             cmd, log_path, timeout=job["timeout_s"], cwd=run_cwd, append=(attempt > 1)
         )
         log_event("task_finished", job=job["name"], run=run_id, exit_code=code,
@@ -723,7 +767,7 @@ def _execute_job_inner(conn, job_id):
                   attempt=attempt)
         if code == 0:
             break
-        if attempt >= MAX_ATTEMPTS or not _is_transient_failure(log_path):
+        if attempt >= attempt_limit or not _is_transient_failure(log_path):
             break
 
     # --- optional verifier task ---
@@ -759,7 +803,7 @@ def _execute_job_inner(conn, job_id):
         c_log = str(LOG_DIR / f"{job['name']}-{ts}-check.log")
         check_timeout = max(job["timeout_s"], 120)  # at least 2 min for verification
         check_cmd = build_cmd(full_prompt, job, f"{job['name']}-{ts}-check")
-        _, check_session, check_output = run_opencode(
+        _, check_session, check_output = run_agent(
             check_cmd, c_log, timeout=check_timeout, cwd=run_cwd
         )
         m = CHECK_RE.search(check_output or "")
@@ -948,16 +992,12 @@ DEAD_PROC_GRACE_S = 180   # let the worker spawn its `opencode run` child first
 DEAD_PROC_MAX_AGE_S = 900  # long runs can pause ~90s between transient retries
 
 
-def _live_opencode_job_names():
-    """Job names with a live `opencode run` process (main/check/report phases)."""
+def _live_job_names():
+    """Job names with a live scheduler agent process."""
     names = set()
     try:
-        for _pid, argv in _iter_proc_cmdlines():
-            if not argv or "opencode" not in os.path.basename(argv[0]):
-                continue
-            if "run" not in argv or "serve" in argv or "web" in argv:
-                continue
-            title = _title_of(argv)
+        for pid, argv in _iter_proc_cmdlines():
+            title = _agent_title(pid, argv)
             if not title or title == "mail-scheduler-agent":
                 continue
             m = TITLE_RE.match(title)
@@ -1017,7 +1057,7 @@ def self_heal(conn, now, just_submitted=None):
     #    Fire ALWAYS-linked dependents here: a relay loop must keep running
     #    even when one of its nodes dies before reporting a normal finish.
     orphan_fired = {}  # job_id -> children re-armed by this heal
-    live_jobs = _live_opencode_job_names()
+    live_jobs = _live_job_names()
     for j in conn.execute("SELECT id, name, timeout_s FROM jobs").fetchall():
         grace = (j["timeout_s"] or 10800) + 180
         for r in conn.execute(
@@ -1208,11 +1248,11 @@ def cmd_add(args):
     try:
         cur = conn.execute(
             """INSERT INTO jobs (name, prompt, dir, schedule, agent, model, auto_approve,
-               check_prompt, report_enabled, timeout_s, next_run_at, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+               check_prompt, report_enabled, timeout_s, next_run_at, created_at, backend)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (args.name, args.prompt, args.dir, schedule, args.agent, args.model,
              1 if args.auto else 0, args.check_prompt,
-             0 if args.no_report else 1, args.timeout, nr, time.time()),
+             0 if args.no_report else 1, args.timeout, nr, time.time(), args.backend),
         )
         new_id = cur.lastrowid
         # chain wiring: --after parents (this job waits for them),
@@ -1260,7 +1300,7 @@ def cmd_list(args):
                    if r["next_run_at"] and r["enabled"] else "-")
             arch = " [archived]" if r["archived"] else ""
             print(f"#{r['id']:>3} [{'on ' if r['enabled'] else 'off'}] {r['name']:<24} "
-                  f"{r['schedule']:<14} status={r['status']:<8} next={nxt}{arch}")
+                  f"{r['schedule']:<14} backend={r['backend']} status={r['status']:<8} next={nxt}{arch}")
         if hidden:
             print(f"(+{hidden} hidden archived/done — use `list --all` to see them)")
     conn.close()
@@ -1487,6 +1527,35 @@ def cmd_rename(args):
     conn.close()
 
 
+def cmd_configure(args):
+    """Change a job in place without losing its history or chain links."""
+    conn = db()
+    try:
+        j = get_job(conn, args.job)
+        if not j:
+            sys.exit(f"error: no such job: {args.job}")
+        if args.prompt is not None and not args.prompt.strip():
+            sys.exit("error: --prompt cannot be empty")
+        if args.timeout is not None and args.timeout <= 0:
+            sys.exit("error: --timeout must be positive")
+        if args.model is not None and not args.model.strip():
+            sys.exit("error: --model cannot be empty")
+        backend = args.backend or j["backend"]
+        model = args.model
+        if model is None and backend == j["backend"]:
+            model = j["model"]
+        conn.execute("UPDATE jobs SET prompt=?, model=?, timeout_s=?, backend=? WHERE id=?",
+                     (args.prompt if args.prompt is not None else j["prompt"],
+                      model, args.timeout if args.timeout is not None else j["timeout_s"],
+                      backend, j["id"]))
+        conn.commit()
+        log_event("job_configured", job=j["name"], model=model, backend=backend, timeout=args.timeout,
+                  prompt_changed=args.prompt is not None)
+        print(f"configured '{j['name']}' (id #{j['id']})")
+    finally:
+        conn.close()
+
+
 def cmd_toggle(args, enabled):
     conn = db()
     j = get_job(conn, args.job)
@@ -1506,7 +1575,7 @@ def cmd_status(args):
     if not j:
         sys.exit(f"no such job: {args.job}")
     print(f"Job #{j['id']} '{j['name']}' enabled={bool(j['enabled'])} archived={bool(j['archived'])} status={j['status']} "
-          f"schedule={j['schedule']} dir={j['dir']} agent={j['agent']} model={j['model']} auto={bool(j['auto_approve'])} timeout={j['timeout_s']}s")
+          f"backend={j['backend']} schedule={j['schedule']} dir={j['dir']} agent={j['agent']} model={j['model']} auto={bool(j['auto_approve'])} timeout={j['timeout_s']}s")
     print(f"prompt: {j['prompt'][:200]}")
     if j["check_prompt"]:
         print(f"check: {j['check_prompt'][:200]}")
@@ -1746,8 +1815,26 @@ def _title_of(argv):
     return None
 
 
+def _agent_title(pid, argv):
+    if not argv:
+        return None
+    exe = os.path.basename(argv[0])
+    if "opencode" in exe and argv[1:2] == ["run"]:
+        return _title_of(argv)
+    if exe == "codex" and "exec" in argv:
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            return None
+        marker = b"SCHEDULER_CODEX_TITLE="
+        for entry in env.split(b"\0"):
+            if entry.startswith(marker):
+                return entry[len(marker):].decode("utf-8", "replace")
+    return None
+
+
 def live_agent_snapshot(now=None):
-    """Combine DB running-runs with live `opencode run` OS processes.
+    """Combine DB running-runs with live agent OS processes.
 
     Returns a dict with daemon info, per-agent rows, orphans and counts.
     """
@@ -1768,7 +1855,7 @@ def live_agent_snapshot(now=None):
         conn.close()
 
     # --- scan OS processes ---
-    opencode_procs = []  # (pid, argv, title, job_guess, phase, meta)
+    agent_procs = []  # (pid, argv, title, job_guess, phase, meta)
     daemon = None
     mail_procs = []
     for pid, argv in _iter_proc_cmdlines():
@@ -1782,20 +1869,7 @@ def live_agent_snapshot(now=None):
                     pass
             daemon = {"pid": pid, "workers": workers, "argv": argv,
                       **_proc_meta(pid)}
-        if "opencode" not in "\x00".join(argv) or "run" not in argv:
-            continue
-        # only `<...>/opencode run ...` agent processes (skips `opencode serve`, auth, etc.)
-        base = os.path.basename(argv[0]) if argv else ""
-        if "opencode" not in base:
-            continue
-        if "serve" in argv or "web" in argv:
-            continue
-        try:
-            if argv.index("run") != 1:
-                continue
-        except ValueError:
-            continue
-        title = _title_of(argv)
+        title = _agent_title(pid, argv)
         if title == "mail-scheduler-agent":
             mail_procs.append((pid, argv))
             continue
@@ -1807,18 +1881,18 @@ def live_agent_snapshot(now=None):
         else:
             job_guess, phase = title, "main?"
         # keep only real agent runs (title carried a run timestamp or is mail agent)
-        opencode_procs.append({
+        agent_procs.append({
             "pid": pid, "argv": argv, "title": title,
             "job_guess": job_guess, "phase": phase,
             **_proc_meta(pid),
         })
 
-    ps_info = _ps_enrich([p["pid"] for p in opencode_procs])
-    for p in opencode_procs:
+    ps_info = _ps_enrich([p["pid"] for p in agent_procs])
+    for p in agent_procs:
         p.update(ps_info.get(p["pid"], {}))
 
     by_job = {}
-    for p in opencode_procs:
+    for p in agent_procs:
         by_job.setdefault(p["job_guess"], []).append(p)
 
     agents = []
@@ -1863,7 +1937,7 @@ def live_agent_snapshot(now=None):
                 "live_proc": True,
             })
 
-    orphans = [p for p in opencode_procs if p["pid"] not in matched_pids]
+    orphans = [p for p in agent_procs if p["pid"] not in matched_pids]
 
     phases = {"main": 0, "check": 0, "report": 0}
     for a in agents:
@@ -1910,7 +1984,7 @@ def format_agents_table(snap, width=0):
              f"| jobs {snap['jobs_running']} running / {snap['jobs_enabled']} enabled / "
              f"{snap['jobs_total']} total  |  {dline}  |  {now}")
     if snap["counts"]["orphan_procs"]:
-        L.append(f"! {snap['counts']['orphan_procs']} orphan opencode proc(s) with no DB run "
+        L.append(f"! {snap['counts']['orphan_procs']} orphan agent proc(s) with no DB run "
                  f"(see bottom)")
     if snap["counts"]["mail_agents"]:
         L.append(f"i mail bridge agents: {snap['counts']['mail_agents']} "
@@ -1944,7 +2018,7 @@ def format_agents_table(snap, width=0):
                      f"log={a['log_path'] or '-'}")
     if snap["orphans"]:
         L.append("")
-        L.append("orphan opencode procs (no matching DB run — may be manual `opencode run`):")
+        L.append("orphan agent processes (no matching DB run):")
         for p in snap["orphans"]:
             L.append(f"  pid={p['pid']} title={p['title'][:60]}")
     out = "\n".join(L)
@@ -2002,16 +2076,17 @@ def main():
     a = sub.add_parser("add", help="add a scheduled job")
     a.add_argument("--name", required=True)
     a.add_argument("--prompt", required=True)
-    a.add_argument("--dir", default=".", help="working dir for opencode (default .)")
+    a.add_argument("--dir", default=".", help="job working directory (default .)")
     a.add_argument("--schedule", help="cron expr, e.g. '*/30 * * * *'")
     a.add_argument("--every", help="interval, e.g. 30m, 2h, 1d")
     a.add_argument("--once", action="store_true", help="run once then disable")
+    a.add_argument("--backend", choices=BACKENDS, default="opencode")
     a.add_argument("--agent")
     a.add_argument("--model")
-    a.add_argument("--auto", action="store_true", help="auto-approve permissions (unattended!)")
-    a.add_argument("--check-prompt", help="verifier instructions (runs as second opencode task)")
+    a.add_argument("--auto", action="store_true", help="auto-approve OpenCode tools or allow Codex workspace writes")
+    a.add_argument("--check-prompt", help="verifier instructions (runs as a second agent task)")
     a.add_argument("--no-report", action="store_true", help="skip the post-run agent quality report")
-    a.add_argument("--timeout", type=int, default=10800, help="max seconds per opencode run (default 10800 = 3h)")
+    a.add_argument("--timeout", type=int, default=10800, help="max seconds per agent run (default 10800 = 3h)")
     a.add_argument("--after", help="comma-separated parent job(s): this job auto-starts after they finish")
     a.add_argument("--after-on", default="SUCCESS", help="chain condition: SUCCESS|FAILURE|ALWAYS (default SUCCESS)")
     a.add_argument("--trigger", help="comma-separated existing job(s): they auto-start after this job finishes")
@@ -2025,6 +2100,13 @@ def main():
     rm = sub.add_parser("remove"); rm.add_argument("job"); rm.set_defaults(fn=cmd_remove)
     rn = sub.add_parser("rename", help="rename a job in place (keeps runs and links)")
     rn.add_argument("job"); rn.add_argument("new_name"); rn.set_defaults(fn=cmd_rename)
+    cf = sub.add_parser("configure", help="change backend/prompt/model/timeout in place (keeps runs and links)")
+    cf.add_argument("job")
+    cf.add_argument("--prompt")
+    cf.add_argument("--backend", choices=BACKENDS, help="switch backend, using its default model unless --model is supplied")
+    cf.add_argument("--model")
+    cf.add_argument("--timeout", type=int)
+    cf.set_defaults(fn=cmd_configure)
     en = sub.add_parser("enable"); en.add_argument("job"); en.set_defaults(fn=lambda x: cmd_toggle(x, True))
     di = sub.add_parser("disable"); di.add_argument("job"); di.set_defaults(fn=lambda x: cmd_toggle(x, False))
     hd = sub.add_parser("hide", help="hide a job from default views (agents see less noise)")

@@ -116,6 +116,9 @@ def api_journal(limit=200):
 
 def api_add(body):
     args = ["add", "--name", body["name"], "--prompt", body["prompt"]]
+    for field in ("backend", "dir", "model"):
+        if body.get(field):
+            args.append(f"--{field}={body[field]}")
     kind = body.get("kind", "interval")
     if kind == "cron":
         args += ["--schedule", body["schedule"]]
@@ -371,7 +374,7 @@ function render(){
     +(lr.duration_s!=null?` <span class="dim mono">${Math.round(lr.duration_s)}s</span>`:''):'<span class="dim">—</span>';
   return `<tr>
    <td><div class="name" onclick="showJob(${j.id})">${esc(j.name)}</div>
-       <div class="dim mono" style="font-size:11px">#${j.id}${j.auto_approve?' · auto':''}</div></td>
+       <div class="dim mono" style="font-size:11px">#${j.id} · ${j.backend==='codex'?'Codex':'OpenCode'}</div></td>
    <td class="mono">${esc(j.schedule)}</td>
     <td>${j.running?pill('running'):j.status==='done'?pill('done'):j.enabled?pill('pending'):pill('disabled')}</td>
    <td>${j.last_ago?`<span class="mono">${esc(j.last_ago)} ago</span>`:'<span class="dim">never</span>'}</td>
@@ -433,6 +436,12 @@ function closeModal(){$('#mbg').classList.remove('open')}
 function openAdd(){
  openModal(`<h2>New Task <span class="x" onclick="closeModal()">×</span></h2>
  <label>Name</label><input id="f-name" placeholder="my-task">
+ <div class="grid2">
+  <div><label for="f-backend">Backend</label>
+   <select id="f-backend" onchange="updateBackend()"><option value="opencode">OpenCode</option><option value="codex">Codex</option></select></div>
+  <div><label for="f-model">Model (optional)</label><input id="f-model" placeholder="Backend default"></div>
+ </div>
+ <label for="f-dir">Working directory (optional)</label><input id="f-dir" placeholder=".">
  <label>Prompt <span class="dim">(self-contained — the agent has no prior context)</span></label>
  <textarea id="f-prompt" rows="5"></textarea>
  <div class="tabs" style="margin-top:14px">
@@ -451,7 +460,7 @@ function openAdd(){
  <div class="grid2">
   <div><label>Timeout (seconds)</label><input id="f-timeout" type="number" value="10800"></div>
   <div><label>&nbsp;</label><label style="display:flex;gap:8px;align-items:center;color:var(--txt)">
-   <input type="checkbox" id="f-auto" checked style="width:auto"> Auto-approve tools (--auto)</label></div>
+   <input type="checkbox" id="f-auto" checked style="width:auto"> <span id="f-auto-label">Auto-approve OpenCode tools</span></label></div>
  </div>
  <label>Verifier prompt <span class="dim">(optional)</span></label>
  <input id="f-check" placeholder="Verify that ...">
@@ -461,11 +470,17 @@ function openAdd(){
  const at=$('#f-at');const d=new Date(Date.now()+3600000);at.value=d.toISOString().slice(0,16);
 }
 function setKind(k){kind=k;for(const x of['cron','every','once']){$('#k-'+x)?.classList.toggle('on',x===k);$('#w-'+x)&&($('#w-'+x).style.display=x===k?'':'none')}}
+function updateBackend(){
+ const codex=$('#f-backend').value==='codex';
+ $('#f-auto').checked=!codex;
+ $('#f-auto-label').textContent=codex?'Allow workspace writes':'Auto-approve OpenCode tools';
+}
 async function createJob(){
  const name=$('#f-name').value.trim(),prompt=$('#f-prompt').value.trim();
  if(!name||!prompt)return toast('Name and prompt are required');
  let b={name,prompt,kind,auto:$('#f-auto').checked,timeout:+$('#f-timeout').value||10800,
-        check_prompt:$('#f-check').value};
+        check_prompt:$('#f-check').value,backend:$('#f-backend').value,
+        dir:$('#f-dir').value.trim(),model:$('#f-model').value.trim()};
  if(kind==='cron')b.schedule=$('#f-cron').value.trim();
  else if(kind==='every')b.every=$('#f-every').value.trim();
   else{
@@ -481,7 +496,7 @@ async function showJob(id){
  const j=jobs.find(x=>x.id===id);if(!j)return;
  const runs=(await api('runs?job_id='+id)).runs.slice(0,10);
  openModal(`<h2>${esc(j.name)} <span class="x" onclick="closeModal()">×</span></h2>
- <div class="mono dim" style="margin-bottom:14px">#${j.id} · ${esc(j.schedule)} · ${j.auto_approve?'auto':'manual'} · timeout ${j.timeout_s}s</div>
+ <div class="mono dim" style="margin-bottom:14px">#${j.id} · ${esc(j.schedule)} · ${j.backend==='codex'?'Codex':'OpenCode'} · ${j.backend==='codex'?(j.auto_approve?'workspace write':'read-only'):(j.auto_approve?'auto':'manual')} · timeout ${j.timeout_s}s</div>
  <label>Prompt</label><pre>${esc(j.prompt)}</pre>
  ${j.check_prompt?`<label>Verifier</label><pre>${esc(j.check_prompt)}</pre>`:''}
  <label>Last 10 runs</label><pre>${runs.map(r=>`${new Date(r.started_at*1000).toLocaleString()}  exit=${r.exit_code??'-'}  ${r.duration_s?Math.round(r.duration_s)+'s':''} ${r.check_passed===0?'CHECK FAILED':''}`).join('\n')||'no runs yet'}</pre>

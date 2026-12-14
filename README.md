@@ -31,7 +31,8 @@ After the task finishes, the scheduler may run up to two more opencode calls:
 | `mail_inbox.db` | IMAP cursor + request tracking |
 | `email_notifier.py` | Gmail SMTP sender |
 | `email_config.json` | SMTP/IMAP credentials (gitignore this) |
-| `use-local-llm.sh` | switch all `vs-*` jobs to a local endpoint (see Model selection) |
+| `scheduler_console.py` | Tailscale console for workflows, schedules, and transcripts |
+| `workflow_ops.py` | Configurable relay recovery, checked merges, and bulk model changes |
 | `logs/activity.jsonl` | machine-readable event log (every event, timestamped) |
 | `logs/journal.md` | human-readable timeline (`scheduler.py journal`) |
 | `logs/<name>-<ts>.log` | raw stdout/stderr of each run (+ `-check.log`, `-report.log`) |
@@ -79,16 +80,13 @@ the whole loop silently. That is now handled in two layers:
   `ALWAYS` children with final status `ABORTED` (`relay_recovered` journal
   event). Nodes inside a cycle stay `done` so the loop does not get two
   workers; their successor re-arms them on the next lap.
-- `relay_watchdog.py` re-runs that heal and kicks a watched relay whose last
-  run is older than `RELAY_STALL_S` (default 45m) with no member running:
-
-  ```bash
-  python3 relay_watchdog.py                    # watches the studio relay
-  python3 relay_watchdog.py other-job          # any relay member
-  ```
-
-  Scheduled as `studio-relay-watchdog` (`@every 30m`). Set `RELAY_STALL_S`
-  in the environment to tune the threshold.
+- `workflow_ops.py recover <profile>` checks for a stalled relay. Add `--apply`
+  to resume one eligible job. Profiles live in
+  `~/.config/opencode-scheduler/workflows.json` and define the ordered `members`,
+  `entry`, `idle_seconds`, and optional file or process `guards`. File guards
+  can represent an explicit pause or convergence. Process guards can keep a
+  relay parked during a build. `resume_rules` can select an entry based on Git
+  branch state. Watchdogs can run the same command from a user timer or job.
 
 ## Hiding clutter (default views exclude archived + done)
 
@@ -135,34 +133,14 @@ default), after the cloud free tier started returning 429s. Verified with
 so agent runs are slower than on the cloud model — size `timeout_s` generously
 (ss-* are at 5400s).
 
-Quick queries (note: the `sqlite3` CLI may be missing — use python3):
+Set up providers in OpenCode configuration and use `workflow_ops.py` to preview
+or apply scheduler model selections. A glob selects matching jobs by name.
 
 ```bash
-# which model is each job pinned to?
-python3 -c "
-import sqlite3
-c = sqlite3.connect('scheduler.db')
-for r in c.execute('select id, name, model from jobs'): print(r)"
-
-# fall back all vs-* jobs to the (local) default
-python3 -c "
-import sqlite3
-c = sqlite3.connect('scheduler.db')
-c.execute(\"update jobs set model=null where name like 'vs-%'\"); c.commit()"
-
-# pin one job to a specific model (there is no in-place CLI for this)
-python3 -c "
-import sqlite3
-c = sqlite3.connect('scheduler.db')
-c.execute(\"update jobs set model='opencode/muse-spark-1.3-contributor-free' where name='vs-qa'\"); c.commit()"
+python3 workflow_ops.py models --match 'sample-*' --model 'provider/model'
+python3 workflow_ops.py models --match 'sample-*' --model 'provider/model' --apply
+python3 workflow_ops.py models --match 'sample-*' --default --apply
 ```
-
-`use-local-llm.sh <baseURL> <model>` is the original helper for switching all
-`vs-*` jobs to a local OpenAI-compatible endpoint; `./use-local-llm.sh "" ""`
-clears the overrides back to the global default. Known quirk: it writes the
-legacy `provider` (singular) key into `opencode.json`, while the current config
-uses `providers` (plural) — verify the provider block after running it with
-arguments.
 
 ## Usage
 
@@ -324,3 +302,54 @@ Check `logs/activity.jsonl` for `email_sent` events.
 
 `--auto` auto-approves all permissions — required for unattended runs but
 dangerous. Only combine it with prompts you trust.
+
+## Schedule a Codex task
+
+Use `--backend codex` on the existing scheduler. For example, to run a
+read-only task once shortly after creation and then every morning at 09:00:
+
+```bash
+python3 ~/opencode-scheduler/scheduler.py add --backend codex \
+  --name morning-review --schedule '0 9 * * *' --dir /home/tomi/project \
+  --prompt 'Summarize yesterday’s changes in this repository.'
+```
+
+In the web console, select **Codex** in **New Task → Backend**. An optional
+model overrides the local Codex default. Codex runs headlessly with the
+daemon account’s Codex configuration and credentials. Use `--auto` or
+**Allow workspace writes** to permit edits within the workspace. Verifier and
+report calls use the same backend.
+
+To switch an existing job while preserving its schedule, history, and links:
+
+```bash
+python3 ~/opencode-scheduler/scheduler.py configure morning-review --backend codex
+```
+
+Switching backends uses the new backend’s default model unless you also supply
+`--model`. Existing jobs use OpenCode until switched.
+
+## Private scheduler console
+
+`scheduler_console.py` serves an independent console on loopback. It reads the
+same job and run database as the daemon. The console inspects workflows and
+allows the owner to preview and edit standalone schedules. One-time dates keep
+an absolute next-run timestamp. New jobs use the backend's default permissions
+for unattended runs with auto-approval disabled.
+
+Deploy behind Tailscale Serve on a dedicated HTTPS port. Set `SCHEDULER_ORIGIN`
+to the full HTTPS origin, `SCHEDULER_OWNER_HASH` to the SHA-256 of the authorized
+owner's lowercased Tailscale login, and `SCHEDULER_TIMEZONE` to the daemon's
+scheduling timezone. Start `python3 scheduler_console.py --port 8789`, then
+publish with `tailscale serve --bg --https=8443 http://127.0.0.1:8789`. The console
+expects Serve's `Tailscale-User-Login` identity header and checks the origin for
+updates. Use `--local --db /absolute/path/to/fixture.db` for an isolated test.
+
+OpenCode transcripts follow persisted assistant text and tool status for active
+runs. Codex output and verifier reports are available after the scheduler records
+them. Linked workflows are read-only in the console.
+
+Merge-gate profiles define `checkout`, `target`, `lock`, and `checks` in the same
+configuration file as relays. Invoke a gate with
+`python3 workflow_ops.py merge <profile> <branch> <message>`. The target must be
+checked out and clean. Checks run in a temporary worktree before promotion.

@@ -1,0 +1,6 @@
+node_modules/
+dist/
+goldens/.actual/
+# Runtime project registry (sidecar data; code falls back to DEFAULT_PROJECTS)
+projects.json
+*.tsbuildinfo

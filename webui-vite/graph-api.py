@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Read-only graph API for the Vite scheduler WebUI (Loops view).
+
+Standalone stdlib sidecar: reads scheduler.db with SQLite mode=ro (same
+pattern as webui.py) and exposes jobs + job_links + relay-loop groups.
+Never writes, never imports scheduler.py, binds loopback only (127.0.0.1).
+The Vite preview proxies /api/graph here; everything else still goes to
+the production webui.py on 8788. The scheduler daemon/core is untouched.
+
+Run: python3 graph-api.py [port]   (default 8790, env GRAPH_PORT overrides)
+"""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent.parent  # opencode-scheduler/
+DB_PATH = BASE / "scheduler.db"
+PORT = int(os.environ.get("GRAPH_PORT") or (sys.argv[1] if len(sys.argv) > 1 else 8790))
+SCHED = BASE / "scheduler.py"
+WORKFLOW_OPS = BASE / "workflow_ops.py"
+OPENCODE_BIN = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
+JOB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+_MODELS_CACHE = {"at": 0.0, "models": [], "default": None}
+PROJECTS_PATH = Path(__file__).resolve().parent / "projects.json"
+_REGISTRY_LOCK = threading.Lock()
+DEFAULT_PROJECTS = [
+    {"id": "studyking", "label": "StudyKing", "color": "#6ea8ff", "prefixes": ["sk-"]},
+    {"id": "cognithor", "label": "Cognithor", "color": "#b7a6ff", "prefixes": ["cognithor-", "cog-", "ui-"]},
+    {"id": "modernoffice", "label": "ModernOffice", "color": "#4cc9ff", "prefixes": ["mo-"]},
+    {"id": "pawn-rl", "label": "Pawn RL", "color": "#35d99a", "prefixes": ["pawn-"]},
+    {"id": "studio", "label": "Studio", "color": "#f5a65b", "prefixes": ["studio-"]},
+    {"id": "goodideas", "label": "Goodideas", "color": "#ffd479", "prefixes": ["goodideas-", "gi-"]},
+    {"id": "ects", "label": "ECTS Tracker", "color": "#7ee2b8", "prefixes": ["ects"]},
+    {"id": "redfish", "label": "Redfish", "color": "#ff9c9c", "prefixes": ["rf-", "redfish"]},
+    {"id": "networking", "label": "Networking Desk", "color": "#6ec3ff", "prefixes": ["networking-"]},
+    {"id": "heilbronn", "label": "Heilbronn", "color": "#e8b4d8", "prefixes": ["heilbronn-"]},
+    {"id": "vs", "label": "VS", "color": "#9ece8f", "prefixes": ["vs-"]},
+    {"id": "ss", "label": "SS", "color": "#f0a35e", "prefixes": ["ss-"]},
+    {"id": "ps", "label": "PS", "color": "#a9b4c9", "prefixes": ["ps-"]},
+    {"id": "prod", "label": "Prod", "color": "#ff7d7d", "prefixes": ["prod-"]},
+    {"id": "hack", "label": "Hack", "color": "#c4a7ff", "prefixes": ["hack-"]},
+]
+
+JOB_FIELDS = (
+    "id,name,dir,schedule,backend,model,auto_approve,timeout_s,enabled,"
+    "archived,status,last_run_at,next_run_at,prompt,check_prompt"
+)
+RUN_FIELDS = (
+    "r.id,r.job_id,r.started_at,r.finished_at,r.duration_s,r.exit_code,r.status,"
+    "r.check_passed,r.report_score"
+)
+
+
+def loop_groups(links):
+    """Keep a cycle together even when it also fans out (from scheduler_console.py)."""
+    children = {}
+    for link in links:
+        children.setdefault(link["parent_id"], []).append(link["child_id"])
+        children.setdefault(link["child_id"], [])
+
+    def reachable(node):
+        visited, pending = set(), [node]
+        while pending:
+            current = pending.pop()
+            if current not in visited:
+                visited.add(current)
+                pending.extend(children[current])
+        return visited
+
+    reach = {node: reachable(node) for node in children}
+    seen, groups = set(), []
+    for node in sorted(children):
+        if node in seen:
+            continue
+        members = {child for child in reach[node] if node in reach[child]}
+        seen.update(members)
+        if len(members) > 1:
+            groups.append(sorted(members))
+    return groups
+
+
+def graph():
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        jobs = [dict(r) for r in conn.execute(f"SELECT {JOB_FIELDS} FROM jobs ORDER BY id")]
+        try:
+            links = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT parent_id,child_id,on_status FROM job_links"
+                )
+            ]
+        except sqlite3.OperationalError:
+            links = []
+    finally:
+        conn.close()
+    return {"now": time.time(), "jobs": jobs, "links": links, "loops": loop_groups(links)}
+
+
+def timeline(limit=600):
+    """Recent runs (started_at DESC) for the Time portal timeline."""
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT {RUN_FIELDS}, j.name AS job_name FROM runs r "
+                "JOIN jobs j ON j.id=r.job_id ORDER BY r.started_at DESC LIMIT ?",
+                (limit,),
+            )
+        ]
+    finally:
+        conn.close()
+    return {"now": time.time(), "runs": rows}
+
+
+def load_registry():
+    try:
+        data = json.loads(PROJECTS_PATH.read_text())
+        if data.get("projects"):
+            return {"projects": data["projects"], "overrides": data.get("overrides") or {}}
+    except Exception:
+        pass
+    return {"projects": [dict(p) for p in DEFAULT_PROJECTS], "overrides": {}}
+
+
+def save_registry(reg):
+    tmp = PROJECTS_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(reg, indent=2))
+    tmp.replace(PROJECTS_PATH)
+
+
+def resolve_project(name, reg, defs):
+    ov = reg["overrides"].get(name)
+    if ov and ov in defs:
+        return defs[ov]
+    for p in reg["projects"]:
+        if name in (p.get("names") or []):
+            return p
+        for pref in p.get("prefixes", []):
+            if name.startswith(pref):
+                return p
+    seg = re.sub(r"[^a-z0-9-]", "-", name.split("-")[0].lower()).strip("-") or "misc"
+    return {"id": seg, "label": seg, "color": "#77839c", "derived": True, "prefixes": []}
+
+
+def _all_jobs():
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute("SELECT id,name,enabled,archived,status FROM jobs ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def projects_payload():
+    reg = load_registry()
+    defs = {p["id"]: p for p in reg["projects"]}
+    agg = {}
+    assignment = {}
+
+    def ensure(p):
+        if p["id"] not in agg:
+            agg[p["id"]] = {
+                **p,
+                "derived": bool(p.get("derived")),
+                "jobs_count": 0,
+                "enabled_count": 0,
+                "running_count": 0,
+                "archived_count": 0,
+            }
+        return agg[p["id"]]
+
+    for p in reg["projects"]:
+        ensure(p)
+    for j in _all_jobs():
+        p = resolve_project(j["name"], reg, defs)
+        assignment[str(j["id"])] = p["id"]
+        a = ensure(p)
+        a["jobs_count"] += 1
+        if j["archived"]:
+            a["archived_count"] += 1
+        elif j["enabled"]:
+            a["enabled_count"] += 1
+        if j["status"] == "running":
+            a["running_count"] += 1
+    return {"projects": list(agg.values()), "assignment": assignment, "overrides": reg["overrides"]}
+
+
+def project_action(body, action):
+    """Bulk disable/enable via scheduler.py CLI (sanctioned path, no DB writes here)."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    pid = str(body.get("project", ""))
+    payload = projects_payload()
+    if pid not in {p["id"] for p in payload["projects"]}:
+        return 404, {"error": "unknown project"}
+    reg = load_registry()
+    defs = {p["id"]: p for p in reg["projects"]}
+    targets, already, skipped_done, running_now = [], 0, 0, []
+    for j in _all_jobs():
+        if j["archived"] or resolve_project(j["name"], reg, defs)["id"] != pid:
+            continue
+        if j["status"] == "running":
+            running_now.append(j["name"])
+        if action == "shutdown":
+            if j["enabled"]:
+                targets.append(j["name"])
+            else:
+                already += 1
+        else:
+            if j["enabled"]:
+                already += 1
+            elif j["status"] == "done":
+                skipped_done += 1
+            else:
+                targets.append(j["name"])
+    verb = "disable" if action == "shutdown" else "enable"
+    changed, failed = [], []
+    for name in targets:
+        r = subprocess.run(
+            [sys.executable, str(SCHED), verb, name],
+            capture_output=True, text=True, timeout=30, cwd=str(BASE),
+        )
+        if r.returncode == 0:
+            changed.append(name)
+        else:
+            failed.append({"name": name, "out": ((r.stdout or "") + (r.stderr or "")).strip()})
+    return 200, {
+        "ok": not failed,
+        "project": pid,
+        "action": action,
+        "changed": changed,
+        "already": already,
+        "skipped_done": skipped_done,
+        "running_now": running_now,
+        "failed": failed,
+    }
+
+
+def assign_project(body):
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    name = str(body.get("name", ""))
+    if not JOB_NAME_RE.fullmatch(name):
+        return 400, {"error": "invalid job name"}
+    project = body.get("project")
+    if project not in (None, "") and (
+        not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", project)
+    ):
+        return 400, {"error": "invalid project id"}
+    row = None
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    try:
+        row = conn.execute("SELECT id FROM jobs WHERE name=?", (name,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return 404, {"error": "job not found"}
+    with _REGISTRY_LOCK:
+        reg = load_registry()
+        defs = {p["id"]: p for p in reg["projects"]}
+        if project:
+            if project not in defs:
+                label = " ".join(w.capitalize() for w in project.split("-"))
+                reg["projects"].append(
+                    {"id": project, "label": label, "color": "#77839c", "prefixes": []}
+                )
+            reg["overrides"][name] = project
+        else:
+            reg["overrides"].pop(name, None)
+        save_registry(reg)
+    return 200, {"ok": True, "name": name, "project": project or None}
+
+
+def models_list():
+    """All models from `opencode models` (cached 120s) + configured default."""
+    now = time.time()
+    if now - _MODELS_CACHE["at"] < 120 and _MODELS_CACHE["models"]:
+        return _MODELS_CACHE["models"], _MODELS_CACHE["default"]
+    default = None
+    try:
+        cfg = json.loads((Path.home() / ".config/opencode/opencode.json").read_text())
+        default = cfg.get("model")
+    except Exception:
+        pass
+    models = []
+    try:
+        r = subprocess.run([OPENCODE_BIN, "models"], capture_output=True, text=True, timeout=90)
+        for line in (r.stdout or "").splitlines():
+            s = line.strip()
+            if s and "/" in s and " " not in s:
+                models.append(s)
+    except Exception:
+        pass
+    # Merge in the configured default and every model already used by a job
+    # (custom/local providers may not appear in `opencode models` output).
+    extras = []
+    if default:
+        extras.append(default)
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+        try:
+            extras += [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT model FROM jobs WHERE model IS NOT NULL AND model != '' ORDER BY model"
+                )
+            ]
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    for m in extras:
+        if m not in models:
+            models.append(m)
+    _MODELS_CACHE.update(at=now, models=models, default=default)
+    return models, default
+
+
+def configure_job(body):
+    """Validate, then apply via the sanctioned CLIs (scheduler.py configure,
+    workflow_ops.py models --default to clear). Returns (status, payload)."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    name = str(body.get("name", ""))
+    if not JOB_NAME_RE.fullmatch(name):
+        return 400, {"error": "invalid job name"}
+    backend = body.get("backend")
+    if backend is not None and backend not in ("opencode", "codex"):
+        return 400, {"error": "invalid backend"}
+    model_present = "model" in body
+    model = body.get("model")
+    if model_present and not isinstance(model, str):
+        return 400, {"error": "model must be a string"}
+    timeout = body.get("timeout")
+    if timeout is not None and (
+        not isinstance(timeout, int) or isinstance(timeout, bool) or not 0 < timeout <= 86400
+    ):
+        return 400, {"error": "invalid timeout"}
+    prompt = body.get("prompt")
+    if prompt is not None and (
+        not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000
+    ):
+        return 400, {"error": "invalid prompt"}
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT id,backend,model,archived FROM jobs WHERE name=?", (name,)
+        ).fetchone()
+        if not row:
+            return 404, {"error": "job not found"}
+        if row["archived"]:
+            return 403, {"error": "archived jobs cannot be configured"}
+        if conn.execute(
+            "SELECT 1 FROM runs WHERE job_id=? AND status='running' LIMIT 1", (row["id"],)
+        ).fetchone():
+            return 409, {"error": "wait for the current run to finish"}
+        current_backend, current_model = row["backend"], row["model"]
+    finally:
+        conn.close()
+    eff_backend = backend or current_backend
+    if model_present and model:
+        allowed, _ = models_list()
+        if model not in allowed and model != current_model:
+            return 400, {"error": "unknown model"}
+    args = [sys.executable, str(SCHED), "configure", name]
+    if backend is not None:
+        args += ["--backend", backend]
+    if model_present and model:
+        args += ["--model", model]
+    if timeout is not None:
+        args += ["--timeout", str(timeout)]
+    if prompt is not None:
+        args += ["--prompt", prompt]
+    r = subprocess.run(args, capture_output=True, text=True, timeout=60, cwd=str(BASE))
+    out = (r.stdout or "") + (r.stderr or "")
+    ok = r.returncode == 0
+    if ok and model_present and not model and eff_backend == current_backend and current_model:
+        r2 = subprocess.run(
+            [sys.executable, str(WORKFLOW_OPS), "models", "--match", name,
+             "--backend", eff_backend, "--default", "--apply"],
+            capture_output=True, text=True, timeout=60, cwd=str(BASE),
+        )
+        out += (r2.stdout or "") + (r2.stderr or "")
+        ok = r2.returncode == 0
+    return 200, {"ok": ok, "out": out.strip()}
+
+
+def loop_power(body):
+    """Turn a workflow on/off using scheduler.py's own relay semantics.
+
+    ON: park non-root @once members (next_run_at = now + 315360000, the same
+    horizon cmd_add uses), enable every member, then run-now the root(s) —
+    the chain then hands off via trigger_dependents. OFF: disable every
+    enabled member and flip done members to pending (still disabled) so the
+    trigger cannot re-arm them; running members finish their current run.
+    """
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    state = body.get("state")
+    members = body.get("members")
+    roots = body.get("roots") or []
+    if state not in ("on", "off"):
+        return 400, {"error": "state must be on or off"}
+    if (
+        not isinstance(members, list)
+        or not members
+        or len(members) > 100
+        or any(not isinstance(x, int) or isinstance(x, bool) for x in members)
+        or any(not isinstance(x, int) or isinstance(x, bool) for x in roots)
+        or not set(roots) <= set(members)
+    ):
+        return 400, {"error": "invalid members/roots"}
+    if state == "on" and not roots:
+        return 400, {"error": "roots required to turn on"}
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        placeholders = ",".join("?" for _ in members)
+        rows = conn.execute(
+            f"SELECT id,name,enabled,archived,status,schedule FROM jobs WHERE id IN ({placeholders})",
+            members,
+        ).fetchall()
+    finally:
+        conn.close()
+    by_id = {r["id"]: r for r in rows}
+    missing = [i for i in members if i not in by_id]
+    if missing:
+        return 404, {"error": f"unknown job ids: {missing}"}
+    skipped_archived = [r["name"] for r in rows if r["archived"]]
+    targets = [r for r in rows if not r["archived"]]
+    running_now = [r["name"] for r in targets if r["status"] == "running"]
+
+    def cli(*args):
+        return subprocess.run(
+            [sys.executable, str(SCHED), *args],
+            capture_output=True, text=True, timeout=30, cwd=str(BASE),
+        )
+
+    def fail(name, r):
+        failed.append({"name": name, "out": ((r.stdout or "") + (r.stderr or "")).strip()})
+
+    enabled, disabled, parked, started, failed = [], [], [], [], []
+    if state == "off":
+        for j in targets:
+            if j["enabled"]:
+                r = cli("disable", j["name"])
+                if r.returncode == 0:
+                    disabled.append(j["name"])
+                else:
+                    fail(j["name"], r)
+        done_ids = [j["id"] for j in targets if j["status"] == "done"]
+        if done_ids:
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=rw", uri=True, timeout=10)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(
+                    "UPDATE jobs SET status='pending' WHERE id=? AND status='done'",
+                    [(i,) for i in done_ids],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+    else:
+        park = [j for j in targets if j["id"] not in roots and j["schedule"] == "@once"]
+        if park:
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=rw", uri=True, timeout=10)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.executemany(
+                    "UPDATE jobs SET status='pending', next_run_at=? WHERE id=?",
+                    [(time.time() + 315360000, j["id"]) for j in park],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            parked = [j["name"] for j in park]
+        for j in targets:
+            if not j["enabled"]:
+                r = cli("enable", j["name"])
+                if r.returncode == 0:
+                    enabled.append(j["name"])
+                else:
+                    fail(j["name"], r)
+        for rid in roots:
+            j = by_id[rid]
+            if j["archived"] or j["status"] == "running":
+                continue
+            r = cli("run-now", j["name"])
+            if r.returncode == 0:
+                started.append(j["name"])
+            else:
+                fail(j["name"], r)
+    return 200, {
+        "ok": not failed,
+        "state": state,
+        "enabled": enabled,
+        "disabled": disabled,
+        "parked": parked,
+        "started": started,
+        "running_now": running_now,
+        "skipped_archived": skipped_archived,
+        "failed": failed,
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path not in ("/api/graph", "/api/timeline", "/api/models", "/api/projects"):
+            return self._json({"error": "unknown"}, 404)
+        try:
+            if path == "/api/graph":
+                return self._json(graph())
+            if path == "/api/timeline":
+                return self._json(timeline())
+            if path == "/api/projects":
+                return self._json(projects_payload())
+            models, default = models_list()
+            return self._json({"models": models, "default_opencode": default, "count": len(models)})
+        except Exception as e:  # keep the core untouched on any failure
+            return self._json({"error": str(e)}, 500)
+
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        if path not in ("/api/configure", "/api/projects/shutdown", "/api/projects/enable", "/api/projects/assign", "/api/loops/power"):
+            return self._json({"error": "unknown"}, 404)
+        length = int(self.headers.get("Content-Length") or 0)
+        if not 0 < length <= 32000:
+            return self._json({"error": "invalid request size"}, 413)
+        if self.headers.get_content_type() != "application/json":
+            return self._json({"error": "expected JSON"}, 400)
+        try:
+            body = json.loads(self.rfile.read(length))
+        except Exception:
+            return self._json({"error": "bad json"}, 400)
+        try:
+            if path == "/api/configure":
+                code, payload = configure_job(body)
+            elif path == "/api/projects/shutdown":
+                code, payload = project_action(body, "shutdown")
+            elif path == "/api/projects/enable":
+                code, payload = project_action(body, "enable")
+            elif path == "/api/loops/power":
+                code, payload = loop_power(body)
+            else:
+                code, payload = assign_project(body)
+            return self._json(payload, code)
+        except Exception as e:
+            return self._json({"error": str(e)}, 500)
+
+    def log_message(self, *_a):
+        pass
+
+
+if __name__ == "__main__":
+    print(f"graph-api → http://127.0.0.1:{PORT}/api/graph (db={DB_PATH})")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
