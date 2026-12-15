@@ -914,7 +914,7 @@ export function ReportModal({ id, onClose }: { id: number; onClose: () => void }
           <div className="mono dim" style={{ marginBottom: 12 }}>
             started {fmtDateTime(r.started_at)} · exit {r.exit_code ?? '-'} · score {r.report_score ?? '-'}
           </div>
-          <AgentText label="Agent output" text={(r.output_text || '(none)').slice(0, 8000)} copy />
+          <AgentText label="Agent output (final message)" text={r.output_text || '(none)'} copy />
           {r.report_text ? <AgentText label="Report" text={r.report_text.slice(0, 8000)} /> : null}
         </>
       ) : (

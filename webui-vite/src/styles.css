@@ -395,3 +395,12 @@ pre::-webkit-scrollbar-track, .modal::-webkit-scrollbar-track { background: tran
 .daemon-queue { border-top: 1px solid var(--line); padding-top: 10px; }
 .daemon-queue-head { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--warn); margin-bottom: 6px; }
 @media (max-width: 720px) { .daemon-card-head { flex-direction: column; } .pool-strip-main { font-size: 12px; } }
+
+/* Loops: cron self-loop diagram + inline edge labels/legend */
+.loop-stage.cron-stage { height: 300px; }
+.loop-edge-label { font-size: 10.5px; font-weight: 700; letter-spacing: .08em; paint-order: stroke; stroke: #0d1119; stroke-width: 4px; stroke-linejoin: round; }
+.loop-cron-label { font-size: 12px; letter-spacing: .03em; }
+.loop-cron-sub { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; paint-order: stroke; stroke: #0d1119; stroke-width: 4px; }
+.loop-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 10px 2px 0; font-size: 11.5px; }
+.loop-legend-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 650; letter-spacing: .03em; }
+.loop-legend-item i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }

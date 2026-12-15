@@ -204,7 +204,7 @@ export interface LoopPowerBody {
   state: 'on' | 'off'
   members: number[]
   roots: number[]
-  kind: 'relay' | 'chain'
+  kind: 'relay' | 'chain' | 'cron'
 }
 
 export interface LoopPowerResult {

@@ -11,6 +11,7 @@ import {
   type Workflow,
 } from '../loops'
 import { fmtDateTime } from '../utils'
+import { isCronSchedule } from '../cron'
 
 const EDGE_COLORS: Record<string, string> = {
   SUCCESS: '#35d99a',
@@ -19,29 +20,50 @@ const EDGE_COLORS: Record<string, string> = {
 }
 const edgeColor = (on: string) => EDGE_COLORS[on] ?? '#a9b4c9'
 
+function workflowKindLabel(w: Workflow, byId: Map<number, GraphJob>): string {
+  if (w.kind === 'relay') return 'Relay loop'
+  if (w.kind === 'chain') return 'Chain'
+  const job = byId.get(w.members[0])
+  return job && isCronSchedule(job.schedule) ? 'Cron loop' : 'Interval loop'
+}
+
+function workflowKindShort(w: Workflow): string {
+  if (w.kind === 'relay') return 'Relay'
+  if (w.kind === 'chain') return 'Chain'
+  return w.schedule && isCronSchedule(w.schedule) ? 'Cron' : 'Interval'
+}
+
+function nodeTriggerLabel(job: GraphJob, linked: Set<number>): string {
+  // Linked @once jobs are fired by the previous node's handoff, not a clock.
+  return linked.has(job.id) && job.schedule === '@once' ? 'handoff' : job.schedule
+}
+
 function NodeCard({
   job,
   state,
   onOpen,
   style,
+  scheduleLabel,
 }: {
   job: GraphJob
   state: string
   onOpen: (id: number) => void
   style?: React.CSSProperties
+  scheduleLabel?: string
 }) {
+  const trigger = scheduleLabel ?? job.schedule
   return (
     <button
       type="button"
       className={`node-card st-${state.toLowerCase()}`}
       style={style}
-      title={`${job.name} · ${job.schedule}`}
+      title={`${job.name} · trigger: ${trigger}${job.schedule !== trigger ? ` (${job.schedule})` : ''}`}
       onClick={() => onOpen(job.id)}
     >
       <span className="node-name">{job.name}</span>
       <span className="node-meta">
         <span className={`node-state st-${state.toLowerCase()}`}>{state}</span>
-        <span className="node-sched mono">{job.schedule}</span>
+        <span className="node-sched mono">{trigger}</span>
       </span>
     </button>
   )
@@ -128,20 +150,43 @@ function RingDiagram({
           const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
           const ox = mid.x - cx
           const oy = mid.y - cy
-          const olen = Math.hypot(ox, oy) || 1
-          const ctrl = { x: mid.x + (ox / olen) * 30, y: mid.y + (oy / olen) * 30 }
+          const olen = Math.hypot(ox, oy)
+          let ctrl: { x: number; y: number }
+          if (olen < 8) {
+            // 2-node rings: midpoint is the centre, so bow the two directed
+            // edges out to opposite sides instead of drawing them on top of
+            // each other.
+            const dx = b.x - a.x
+            const dy = b.y - a.y
+            const len = Math.hypot(dx, dy) || 1
+            const bow = Math.min(260, Math.max(120, rx * 0.85))
+            ctrl = { x: mid.x + (dy / len) * bow, y: mid.y - (dx / len) * bow }
+          } else {
+            ctrl = { x: mid.x + (ox / olen) * 34, y: mid.y + (oy / olen) * 34 }
+          }
           const s = trim(a, ctrl, 96)
           const e2 = trim(b, ctrl, 104)
+          const labelPos = { x: (mid.x + ctrl.x) / 2, y: (mid.y + ctrl.y) / 2 + 3 }
           return (
-            <path
-              key={`${id}-${next}`}
-              d={`M ${s.x} ${s.y} Q ${ctrl.x} ${ctrl.y} ${e2.x} ${e2.y}`}
-              fill="none"
-              stroke={edgeColor(edge.on_status)}
-              strokeWidth={2.25}
-              strokeDasharray={edge.on_status === 'FAILURE' ? '6 4' : undefined}
-              markerEnd={`url(#arrow-${edge.on_status})`}
-            />
+            <g key={`${id}-${next}`}>
+              <path
+                d={`M ${s.x} ${s.y} Q ${ctrl.x} ${ctrl.y} ${e2.x} ${e2.y}`}
+                fill="none"
+                stroke={edgeColor(edge.on_status)}
+                strokeWidth={2.25}
+                strokeDasharray={edge.on_status === 'FAILURE' ? '6 4' : undefined}
+                markerEnd={`url(#arrow-${edge.on_status})`}
+              />
+              <text
+                className="loop-edge-label"
+                x={labelPos.x}
+                y={labelPos.y}
+                textAnchor="middle"
+                fill={edgeColor(edge.on_status)}
+              >
+                {edge.on_status}
+              </text>
+            </g>
           )
         })}
       </svg>
@@ -161,6 +206,7 @@ function RingDiagram({
             state={jobStateLabel(job, now, linked.has(id))}
             onOpen={onOpen}
             style={{ left: p.x, top: p.y }}
+            scheduleLabel={nodeTriggerLabel(job, linked)}
           />
         )
       })}
@@ -193,7 +239,12 @@ function FlowDiagram({
         const edge = next ? edges.find((e) => e.parent_id === id && e.child_id === next) : undefined
         return (
           <span className="flow-step" key={id}>
-            <NodeCard job={job} state={jobStateLabel(job, now, linked.has(id))} onOpen={onOpen} />
+            <NodeCard
+              job={job}
+              state={jobStateLabel(job, now, linked.has(id))}
+              onOpen={onOpen}
+              scheduleLabel={nodeTriggerLabel(job, linked)}
+            />
             {i < order.length - 1 && (
               <span className="flow-arrow" style={edge ? { color: edgeColor(edge.on_status) } : undefined}>
                 <span className="flow-arrow-glyph">→</span>
@@ -328,12 +379,79 @@ function LayeredDiagram({
                   nodeRefs.current.set(id, el)
                 }}
               >
-                <NodeCard job={job} state={jobStateLabel(job, now, linked.has(id))} onOpen={onOpen} />
+                <NodeCard
+              job={job}
+              state={jobStateLabel(job, now, linked.has(id))}
+              onOpen={onOpen}
+              scheduleLabel={nodeTriggerLabel(job, linked)}
+            />
               </div>
             )
           })}
         </div>
       ))}
+    </div>
+  )
+}
+
+/** Self-loop diagram for a standalone repeating cron/interval job:
+ *  job → schedule → back to job. */
+function CronLoopDiagram({
+  job,
+  state,
+  onOpen,
+}: {
+  job: GraphJob
+  state: string
+  onOpen: (id: number) => void
+}) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [size, setSize] = useState({ w: 860, h: 300 })
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const update = () => setSize({ w: el.clientWidth, h: el.clientHeight })
+    update()
+    const ro = new ResizeObserver(update)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+  const { w, h } = size
+  const cx = w / 2
+  const cy = h / 2 + 20
+  const color = EDGE_COLORS.ALWAYS
+  const path = `M ${cx + 94} ${cy - 4} C ${cx + 250} ${cy + 6}, ${cx + 230} ${cy - 142}, ${cx} ${cy - 40}`
+  const labelX = cx + 132
+  const labelY = cy - 96
+  return (
+    <div className="loop-stage cron-stage" ref={ref}>
+      <svg className="loop-svg" viewBox={`0 0 ${w} ${h}`} width={w} height={h} aria-hidden="true">
+        <defs>
+          <marker id="arrow-cron" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 9 5 L 0 9 z" fill={color} />
+          </marker>
+        </defs>
+        <path
+          d={path}
+          fill="none"
+          stroke={color}
+          strokeWidth={2.25}
+          strokeDasharray="7 4"
+          markerEnd="url(#arrow-cron)"
+        />
+        <text className="loop-edge-label loop-cron-label" x={labelX} y={labelY} textAnchor="middle" fill={color}>
+          {job.schedule}
+        </text>
+        <text className="loop-cron-sub" x={labelX} y={labelY + 15} textAnchor="middle" fill="var(--dim)">
+          repeats
+        </text>
+      </svg>
+      <NodeCard
+        job={job}
+        state={state}
+        onOpen={onOpen}
+        style={{ left: cx, top: cy }}
+      />
     </div>
   )
 }
@@ -393,8 +511,8 @@ export default function LoopsView({
   const memberSet = new Set(group.members)
   const inEdges = edgesWithin(graph.links, group.members)
   const external = graph.links.filter((l) => memberSet.has(l.parent_id) !== memberSet.has(l.child_id))
-  const ringOrder = group.cycle ? simpleCycleOrder(group.members, inEdges) : null
-  const chainOrder = !group.cycle ? simpleChainOrder(group.members, inEdges) : null
+  const ringOrder = group.kind === 'relay' ? simpleCycleOrder(group.members, inEdges) : null
+  const chainOrder = group.kind !== 'relay' && group.kind !== 'cron' ? simpleChainOrder(group.members, inEdges) : null
   const runningNow = group.members.map((id) => byId.get(id)).filter((j) => j?.status === 'running')
   const nextEligible = group.members
     .map((id) => byId.get(id))
@@ -404,6 +522,19 @@ export default function LoopsView({
   const heads = group.members.filter((id) => !inEdges.some((e) => e.child_id === id))
   const rootIds = ringOrder ? [ringOrder[0]] : chainOrder ? [chainOrder[0]] : heads
   const rootName = byId.get(rootIds[0])?.name ?? ''
+  const kindLabel = workflowKindLabel(group, byId)
+  const loopStateText =
+    group.kind === 'cron'
+      ? group.power === 'OFF'
+        ? `Loop OFF — ${group.armed}/${group.total} enabled · ${group.schedule ?? 'repeating schedule'}`
+        : `Loop ON — repeats ${group.schedule ?? ''}${nextEligible ? ` · next ${fmtDateTime(nextEligible.next_run_at ?? graph.now)}` : ''}`
+      : group.kind === 'relay'
+        ? group.power === 'OFF'
+          ? 'Loop OFF — all nodes disabled'
+          : runningNow.length
+            ? `Loop ON — ${runningNow.map((j) => j!.name).join(', ')} running · handoff arms the next node automatically`
+            : `Loop ON — relay armed (${group.armed}/${group.total} enabled) · waiting for ${rootName}`
+        : `Loop ${group.power} — ${group.armed}/${group.total} nodes enabled`
   async function doPower() {
     if (!confirmPower) return
     setPowerBusy(true)
@@ -412,7 +543,7 @@ export default function LoopsView({
         state: confirmPower,
         members: group.members,
         roots: rootIds,
-        kind: group.cycle ? 'relay' : 'chain',
+        kind: group.kind,
       })
       if (r.error) {
         onToast(r.error)
@@ -498,7 +629,7 @@ export default function LoopsView({
                   {w.label}
                 </span>
                 <small>
-                  {w.members.length} jobs · {w.cycle ? 'Relay' : 'Chain'} · {w.power}
+                  {w.members.length} {w.members.length === 1 ? 'job' : 'jobs'} · {workflowKindShort(w)} · {w.power}
                 </small>
               </button>
             ))}
@@ -508,7 +639,7 @@ export default function LoopsView({
         <div className="card loop-panel">
           <div className="loop-panel-head">
             <h3>{group.label}</h3>
-            <span className={`pill ${group.cycle ? 'run' : 'warnp'}`}>{group.cycle ? 'Relay loop' : 'Chain'}</span>
+            <span className={`pill ${group.kind === 'chain' ? 'warnp' : 'run'}`}>{kindLabel}</span>
             <span className={`pill power-${group.power.toLowerCase()}`}>
               {group.power === 'ON' ? '● ON' : group.power === 'OFF' ? '○ OFF' : '◐ PARTIAL'}
             </span>
@@ -523,15 +654,19 @@ export default function LoopsView({
               </button>
             )}
           </div>
-          <p className="dim mono loop-state">
-            Loop {group.power} — {group.armed}/{group.total} nodes enabled
-          </p>
+          <p className="dim mono loop-state">{loopStateText}</p>
           {confirmPower && (
             <div className="power-confirm">
               <span>
                 {confirmPower === 'on'
-                  ? `Enable all ${group.total} nodes and start from ${rootName}? Others stay parked until the baton reaches them.`
-                  : `Disable all ${group.total} nodes? A running node finishes its current run, then the loop stops.`}
+                  ? group.kind === 'cron'
+                    ? `Enable ${rootName} and run it now? It will then repeat on its schedule (${group.schedule ?? ''}).`
+                    : group.kind === 'relay'
+                      ? `Enable all ${group.total} nodes and start from ${rootName}? Others stay parked until the baton reaches them.`
+                      : `Enable all ${group.total} nodes and start from ${rootName}? The chain will run through in order.`
+                  : group.kind === 'cron'
+                    ? `Disable ${rootName}? A running instance finishes its current run, then the loop stops.`
+                    : `Disable all ${group.total} nodes? A running node finishes its current run, then the loop stops.`}
               </span>
               <button
                 type="button"
@@ -547,12 +682,30 @@ export default function LoopsView({
             </div>
           )}
 
-          {ringOrder ? (
+          {group.kind === 'cron' ? (
+            (() => {
+              const job = byId.get(group.members[0])
+              return job ? (
+                <CronLoopDiagram job={job} state={jobStateLabel(job, graph.now, false)} onOpen={onOpenJobId} />
+              ) : null
+            })()
+          ) : ringOrder ? (
             <RingDiagram order={ringOrder} edges={inEdges} byId={byId} linked={linked} now={graph.now} label={group.label} onOpen={onOpenJobId} />
           ) : chainOrder ? (
             <FlowDiagram order={chainOrder} edges={inEdges} byId={byId} linked={linked} now={graph.now} onOpen={onOpenJobId} />
           ) : (
             <LayeredDiagram members={group.members} edges={inEdges} byId={byId} linked={linked} now={graph.now} onOpen={onOpenJobId} />
+          )}
+          {inEdges.length > 0 && (
+            <div className="loop-legend" aria-label="Edge condition colours">
+              {[...new Set(inEdges.map((e) => e.on_status))].map((on) => (
+                <span key={on} className="loop-legend-item">
+                  <i style={{ background: edgeColor(on) }} aria-hidden="true" />
+                  {on}
+                </span>
+              ))}
+              <span className="dim">arrow colour = handoff condition</span>
+            </div>
           )}
 
           {runningNow.length ? (
@@ -574,6 +727,8 @@ export default function LoopsView({
                 {nextEligible.name} · {fmtDateTime(nextEligible.next_run_at ?? graph.now)}
               </p>
             </>
+          ) : group.kind === 'cron' && group.power === 'OFF' ? (
+            <p className="dim">No active run — this repeat loop is paused.</p>
           ) : (
             <p className="dim">No active run or queued handoff.</p>
           )}

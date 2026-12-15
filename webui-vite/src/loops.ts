@@ -2,6 +2,7 @@
 // Improved port of the Codex-built console logic (console_assets/app.js
 // linkedWorkflows/state): cycles come from the server (graph-api loops),
 // remaining links are grouped into connected chains.
+import { isCronSchedule, isIntervalSchedule } from './cron'
 import type { GraphData, GraphJob, GraphLink } from './types'
 
 export interface Workflow {
@@ -9,6 +10,9 @@ export interface Workflow {
   label: string
   members: number[]
   cycle: boolean
+  kind: 'relay' | 'chain' | 'cron'
+  /** Repeating schedule for a cron/interval loop (single unlinked job). */
+  schedule?: string
   active: boolean
   /** Loop power: ON = armed (any node running, or every node enabled),
    *  OFF = no node enabled, PARTIAL = some nodes enabled, some paused. */
@@ -31,6 +35,7 @@ export function jobStateLabel(job: GraphJob, now: number, linked: boolean): stri
 }
 
 function workflowLabel(names: string[]): string {
+  if (names.length === 1) return names[0]
   const parts = names[0].split('-')
   while (parts.length > 1 && !names.every((n) => n.startsWith(parts.join('-') + '-'))) parts.pop()
   return names.every((n) => n.startsWith(parts[0] + '-')) ? parts.join(' ') : names[0]
@@ -40,9 +45,10 @@ export function linkedWorkflows(graph: GraphData): Workflow[] {
   const byId = graphById(graph)
   const linked = new Set(graph.links.flatMap((l) => [l.parent_id, l.child_id]))
   const cycleMembers = new Set(graph.loops.flat())
-  const groups: { members: number[]; cycle: boolean }[] = graph.loops.map((members) => ({
+  const groups: { members: number[]; cycle: boolean; kind: Workflow['kind']; schedule?: string }[] = graph.loops.map((members) => ({
     members: [...members].sort((a, b) => a - b),
     cycle: true,
+    kind: 'relay',
   }))
   const neighbors = new Map<number, number[]>()
   for (const { parent_id: p, child_id: c } of graph.links) {
@@ -64,7 +70,14 @@ export function linkedWorkflows(graph: GraphData): Workflow[] {
       members.push(id)
       queue.push(...neighbors.get(id)!)
     }
-    groups.push({ members: members.sort((a, b) => a - b), cycle: false })
+    groups.push({ members: members.sort((a, b) => a - b), cycle: false, kind: 'chain' })
+  }
+  // Standalone repeating jobs are implicit 1-node loops: job → schedule → job.
+  // They have no job_links rows, so the graph sidecar's cycles cannot see them.
+  for (const job of graph.jobs) {
+    if (linked.has(job.id) || job.archived) continue
+    if (!isCronSchedule(job.schedule) && !isIntervalSchedule(job.schedule)) continue
+    groups.push({ members: [job.id], cycle: false, kind: 'cron', schedule: job.schedule })
   }
   const workflows = groups.map((group) => {
     const names = group.members.map((id) => byId.get(id)?.name ?? `#${id}`)
@@ -77,8 +90,19 @@ export function linkedWorkflows(graph: GraphData): Workflow[] {
       return !!job && !!job.enabled && !job.archived
     }).length
     const anyRunning = group.members.some((id) => byId.get(id)?.status === 'running')
+    // Relay loops deliberately arm one node at a time, so any armed/running
+    // node means the loop is ON. Chains still report PARTIAL when some nodes
+    // are disabled; cron loops are ON whenever their job is enabled/running.
     const power: Workflow['power'] =
-      anyRunning || armed === group.members.length ? 'ON' : armed === 0 ? 'OFF' : 'PARTIAL'
+      group.kind === 'relay' || group.kind === 'cron'
+        ? anyRunning || armed > 0
+          ? 'ON'
+          : 'OFF'
+        : anyRunning || armed === group.members.length
+          ? 'ON'
+          : armed === 0
+            ? 'OFF'
+            : 'PARTIAL'
     return {
       ...group,
       key: group.members.join('-'),

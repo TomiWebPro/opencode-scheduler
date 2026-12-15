@@ -648,15 +648,19 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
             stdout = ""
             exit_code = -2
     session_id = None
-    text_parts = []
-
-    # try structured json events first (--format json style lines)
+    # The run's "Agent output" is the agent's FINAL assistant message, not the
+    # whole working transcript. opencode/codex emit intermediate assistant
+    # commentary plus every tool result; concatenating those made the UI show
+    # whichever progress update happened to fall in the first 8000 chars.
+    assistant_msgs = []  # [(message_id, [text, ...])]
+    tool_outputs = []
+    plain_parts = []
     for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
             # plain (non-JSON) stdout is still real output — keep it
             if line:
-                text_parts.append(line)
+                plain_parts.append(line)
             continue
         try:
             ev = json.loads(line)
@@ -669,7 +673,7 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
             elif event_type == "item.completed":
                 item = ev.get("item", {})
                 if item.get("type") == "agent_message" and item.get("text"):
-                    text_parts.append(item["text"])
+                    assistant_msgs.append((str(item.get("id") or len(assistant_msgs)), [item["text"].strip()]))
             elif event_type == "turn.failed" and exit_code == 0:
                 exit_code = 1
             continue
@@ -679,18 +683,27 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
             sid = props["info"].get("id") or props["info"].get("sessionID")
         if sid:
             session_id = sid
-        # capture assistant text replies
         part = props.get("part") or ev.get("part") or {}
         if isinstance(part, dict) and part.get("type") == "text" and part.get("text", "").strip():
-            text_parts.append(part["text"].strip())
-        # capture tool results (e.g. a command's stdout) so command output
-        # isn't lost when the agent doesn't echo it back as text
+            text = part["text"].strip()
+            key = str(part.get("messageID") or part.get("id") or len(assistant_msgs))
+            if assistant_msgs and assistant_msgs[-1][0] == key:
+                assistant_msgs[-1][1].append(text)
+            else:
+                assistant_msgs.append((key, [text]))
+        # Tool results are kept only as a fallback for runs where the agent
+        # never produced a final text reply.
         if isinstance(part, dict) and part.get("type") == "tool":
             out = part.get("state", {}).get("output") or part.get("output")
             if isinstance(out, str) and out.strip():
-                text_parts.append(out.strip())
+                tool_outputs.append(out.strip())
 
-    text = "\n\n".join(text_parts).strip() or stdout.strip()
+    if assistant_msgs:
+        text = "\n\n".join(assistant_msgs[-1][1]).strip()
+    elif tool_outputs:
+        text = tool_outputs[-1].strip()
+    else:
+        text = "\n".join(plain_parts).strip() or stdout.strip()
 
     if not codex and not session_id:
         m = UUID_RE.search(stdout)

@@ -90,13 +90,68 @@ def api_agents():
                 "agents": [], "daemon": None}
 
 
+def _final_agent_message(log_path):
+    """Extract the last assistant message from an opencode/codex JSON log.
+
+    Older runs stored the whole working transcript (intermediate commentary +
+    tool results) in output_text; the UI should show only the final reply.
+    """
+    if not log_path:
+        return None
+    try:
+        with open(log_path, errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    assistant = []  # [(message_id, [text, ...])]
+    tool_outputs = []
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        # codex --json events
+        if ev.get("type") == "item.completed":
+            item = ev.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                assistant.append((str(item.get("id") or len(assistant)), [item["text"].strip()]))
+            continue
+        props = ev.get("properties") or {}
+        part = props.get("part") or ev.get("part") or {}
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and str(part.get("text") or "").strip():
+            text = part["text"].strip()
+            key = str(part.get("messageID") or part.get("id") or len(assistant))
+            if assistant and assistant[-1][0] == key:
+                assistant[-1][1].append(text)
+            else:
+                assistant.append((key, [text]))
+        elif part.get("type") == "tool":
+            out = (part.get("state") or {}).get("output") or part.get("output")
+            if isinstance(out, str) and out.strip():
+                tool_outputs.append(out.strip())
+    if assistant:
+        return "\n\n".join(assistant[-1][1]).strip()
+    if tool_outputs:
+        return tool_outputs[-1].strip()
+    return None
+
+
 def api_report(run_id):
     conn = db()
     r = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
     conn.close()
     if not r:
         return {"error": "not found"}
-    return dict(r)
+    d = dict(r)
+    final = _final_agent_message(d.get("log_path"))
+    if final:
+        d["output_text"] = final
+    return d
 
 
 def api_journal(limit=200):
