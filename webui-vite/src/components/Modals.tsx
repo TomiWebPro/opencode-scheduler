@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
-import type { Job, ProjectInfo, Run, ScheduleKind } from '../types'
-import { cleanAgentText, fmtDateTime } from '../utils'
+import type { DeferredJob, Job, ProjectInfo, Run, ScheduleKind } from '../types'
+import { cleanAgentText, fmtDateTime, fmtDur } from '../utils'
 import Pill from './Pill'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -196,7 +196,7 @@ export function AddTaskModal({
       <label>Project</label>
       <select value={aProject} onChange={(e) => setAProject(e.target.value)}>
         <option value="">Auto (by name rule)</option>
-        {(projects ?? []).filter((p) => !p.derived).map((p) => (
+        {(projects ?? []).filter((p) => !p.derived && !p.archived).map((p) => (
           <option key={p.id} value={p.id}>
             {p.label}
           </option>
@@ -275,6 +275,7 @@ export function JobModal({
   projectLabel,
   projectOverride,
   projects,
+  deferred,
 }: {
   job: Job
   onClose: () => void
@@ -284,6 +285,7 @@ export function JobModal({
   projectLabel?: string
   projectOverride?: string | null
   projects?: ProjectInfo[]
+  deferred?: DeferredJob
 }) {
   const [runs, setRuns] = useState<Run[]>([])
   const [current, setCurrent] = useState<Job>(job)
@@ -383,6 +385,12 @@ export function JobModal({
         <span className="mono">{projectLabel ?? '—'}</span>
         {projectOverride && <span className="dim">(set manually)</span>}
       </div>
+      {deferred && (
+        <div className="defer-note">
+          <strong>Deferred</strong> — {deferred.reason_text}. Waiting {fmtDur(deferred.waiting_s)}; it stays
+          queued oldest-first and starts automatically when a worker slot frees.
+        </div>
+      )}
       {editing ? (
         <>
           <label>Backend</label>
@@ -406,7 +414,7 @@ export function JobModal({
           <label>Project</label>
           <select value={eProject} onChange={(e) => setEProject(e.target.value)}>
             <option value="">Auto (by name rule)</option>
-            {(projects ?? []).filter((p) => !p.derived).map((p) => (
+            {(projects ?? []).filter((p) => !p.derived && !p.archived).map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label}
               </option>

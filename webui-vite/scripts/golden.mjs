@@ -42,8 +42,10 @@ const FIXTURES = {
       {
         id: 1, name: 'nightly-tests', schedule: '0 21 * * *', backend: 'opencode',
         model: null, auto_approve: 1, timeout_s: 10800, enabled: 1, archived: 0,
-        status: 'pending', running: false, next_run_at: FIXED_MS / 1000 + 8 * 3600,
-        next_in: 'in 8h', last_run_at: FIXED_MS / 1000 - 7200, last_ago: '2h',
+        status: 'pending', running: false, next_run_at: FIXED_MS / 1000,
+        next_in: 'due now', last_run_at: FIXED_MS / 1000 - 7200, last_ago: '2h',
+        deferred_since: FIXED_MS / 1000 - 90, deferred_reason: 'all_workers_busy',
+        deferred_workers: 1, deferred_busy: 1,
         prompt: 'Run the test suite in this repo and fix trivial failures. Ünïcode — “quoted” · ✓.',
         check_prompt: 'Confirm the test suite passes; run it yourself to be sure.',
         last_result: { status: 'done', exit_code: 0, duration_s: 754, finished_at: FIXED_MS / 1000 - 6446 },
@@ -144,8 +146,9 @@ const GRAPH_FIXTURE = {
 
 const PROJECTS_FIXTURE = {
   projects: [
-    { id: 'nightly', label: 'Nightly', color: '#6ea8ff', derived: false, jobs_count: 3, enabled_count: 2, running_count: 1, archived_count: 0 },
-    { id: 'cleanup', label: 'Cleanup', color: '#77839c', derived: false, jobs_count: 2, enabled_count: 0, running_count: 0, archived_count: 1 },
+    { id: 'nightly', label: 'Nightly', color: '#6ea8ff', prefixes: ['nightly-'], derived: false, jobs_count: 3, enabled_count: 2, running_count: 1, archived_count: 0 },
+    { id: 'cleanup', label: 'Cleanup', color: '#77839c', prefixes: [], derived: false, jobs_count: 2, enabled_count: 0, running_count: 0, archived_count: 1 },
+    { id: 'oldproj', label: 'OldProj', color: '#77839c', prefixes: ['old-'], derived: false, archived: true, jobs_count: 2, enabled_count: 0, running_count: 0, archived_count: 2 },
   ],
   assignment: { '1': 'nightly', '2': 'nightly', '3': 'cleanup', '4': 'cleanup', '5': 'nightly' },
   overrides: {},
@@ -162,10 +165,34 @@ const TIMELINE_FIXTURE = {
   ],
 }
 
+const DAEMON_FIXTURE = {
+  now: FIXED_MS / 1000,
+  running: true,
+  pid: 999,
+  poll_s: 10,
+  cli_workers: 1,
+  setting_workers: null,
+  workers: 1,
+  busy: 1,
+  free: 0,
+  deferred_count: 1,
+  deferred: [
+    {
+      id: 1, name: 'nightly-tests', deferred_since: FIXED_MS / 1000 - 90, waiting_s: 90,
+      reason: 'all_workers_busy', reason_text: 'All 1 worker slots are busy (1 running)',
+      workers: 1, busy: 1, next_run_at: FIXED_MS / 1000,
+    },
+  ],
+  stagger_s: 30, min_workers: 1, max_workers: 100, daemon_stale: false,
+}
+
 function jsonFor(url) {
   const u = new URL(url)
   const p = u.pathname
   if (p === '/api/projects') return PROJECTS_FIXTURE
+  if (p === '/api/projects/create')
+    return { ok: true, project: { id: 'newproj', label: 'NewProj', color: '#35d99a', prefixes: [] } }
+  if (p === '/api/jobs/action') return { ok: true }
   if (p.startsWith('/api/projects/'))
     return { ok: true, project: 'nightly', changed: [], already: 0, skipped_done: 0, running_now: [], failed: [] }
   if (p === '/api/loops/power')
@@ -175,6 +202,8 @@ function jsonFor(url) {
     return { models: ['anthropic/claude-sonnet-4-5', 'llamacpp/qwen3.8-27b', 'openai/gpt-5.5'], default_opencode: 'llamacpp/qwen3.8-27b', count: 3 }
   if (p === '/api/configure') return { ok: true, out: 'configured' }
   if (p === '/api/timeline') return TIMELINE_FIXTURE
+  if (p === '/api/daemon') return DAEMON_FIXTURE
+  if (p === '/api/daemon/workers') return { ...DAEMON_FIXTURE, ok: true, out: 'worker limit set' }
   if (p === '/api/jobs') return FIXTURES.jobs
   if (p === '/api/agents') return FIXTURES.agents
   if (p === '/api/runs') {
@@ -271,8 +300,16 @@ async function main() {
   await new Promise((r) => setTimeout(r, 300))
   shots.time = await page.screenshot()
 
-  await clickText(page, 'Projects')
-  await waitText(page, 'Auto → Nightly')
+  await clickText(page, 'Configure')
+  await waitText(page, 'Project settings')
+  await new Promise((r) => setTimeout(r, 300))
+  await page.evaluate(() => {
+    ;[...document.querySelectorAll('button')]
+      .find((e) => e.textContent.trim().startsWith('＋ New project'))
+      ?.click()
+  })
+  await page.waitForFunction(() => document.querySelector('input[aria-label="New project label"]'))
+  await page.type('input[aria-label="New project label"]', 'NewProj')
   await new Promise((r) => setTimeout(r, 300))
   shots.projects = await page.screenshot()
 

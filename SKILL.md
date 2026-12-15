@@ -77,6 +77,13 @@ curl -s http://127.0.0.1:8790/api/projects
 # assign / move a job to a project (writes an override, saves immediately):
 curl -s -X POST http://127.0.0.1:8790/api/projects/assign \
   -H 'Content-Type: application/json' -d '{"name":"<job>","project":"studyking"}'
+# create a brand-new project (label required; id/color/prefixes optional):
+curl -s -X POST http://127.0.0.1:8790/api/projects/create \
+  -H 'Content-Type: application/json' -d '{"label":"LLM Chess","prefixes":["lmchess-"]}'
+# archive/unarchive a project itself (organizational only; jobs untouched;
+# archive is refused with 409 while the project has enabled jobs — shutdown first):
+curl -s -X POST http://127.0.0.1:8790/api/projects/archive \
+  -H 'Content-Type: application/json' -d '{"project":"ps","archived":true}'
 # clear the assignment (back to Auto = prefix rule / derived bucket):
 curl -s -X POST http://127.0.0.1:8790/api/projects/assign \
   -H 'Content-Type: application/json' -d '{"name":"<job>","project":null}'
@@ -167,10 +174,12 @@ How to configure a job into a project:
   extra step. Only POST an assign override afterwards if the name rules
   don't fit (e.g. legacy names) or the user explicitly moves the job.
 - **Existing job:** `POST /api/projects/assign` with
-  `{"name":"<job>","project":"<id>"}` — saves immediately. A project id
-  not in the registry is auto-created (grey, no prefixes): only invent a
-  new id when the user actually wants a new project, never as a filing
-  shortcut. Unknown job → 404, malformed name/id → 400, no mutation.
+  `{"name":"<job>","project":"<id>"}` — saves immediately. For a brand-new
+  project use `POST /api/projects/create` `{"label","id?","color?","prefixes?"}`
+  (409 if the id exists); assign also auto-creates an unknown id (grey, no
+  prefixes) as a fallback — only invent a new project when the user actually
+  wants one, never as a filing shortcut. Unknown job → 404, malformed
+  name/id → 400, no mutation.
 - **Back to Auto:** same endpoint with `"project":null` clears the override.
 - **Or not at all:** assignment is optional. If a job clearly belongs to no
   defined project, leave it on Auto (its derived bucket) — do not force-fit

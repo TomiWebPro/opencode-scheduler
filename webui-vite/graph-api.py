@@ -26,6 +26,9 @@ DB_PATH = BASE / "scheduler.db"
 PORT = int(os.environ.get("GRAPH_PORT") or (sys.argv[1] if len(sys.argv) > 1 else 8790))
 SCHED = BASE / "scheduler.py"
 WORKFLOW_OPS = BASE / "workflow_ops.py"
+MIN_WORKERS = 1
+MAX_WORKERS = 100
+STAGGER_SECONDS = 30
 OPENCODE_BIN = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
 JOB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 _MODELS_CACHE = {"at": 0.0, "models": [], "default": None}
@@ -174,6 +177,7 @@ def projects_payload():
             agg[p["id"]] = {
                 **p,
                 "derived": bool(p.get("derived")),
+                "archived": bool(p.get("archived")),
                 "jobs_count": 0,
                 "enabled_count": 0,
                 "running_count": 0,
@@ -281,6 +285,266 @@ def assign_project(body):
             reg["overrides"].pop(name, None)
         save_registry(reg)
     return 200, {"ok": True, "name": name, "project": project or None}
+
+
+def create_project(body):
+    """Create a project in the registry. Label required; id (slugified from
+    the label when omitted), #rrggbb color and name prefixes optional.
+    Prefix order matters: rules are first-match, new projects append last."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    label = str(body.get("label", "")).strip()
+    if not label or len(label) > 60 or any(ord(c) < 32 for c in label):
+        return 400, {"error": "label required (1-60 chars)"}
+    raw_id = body.get("id")
+    if raw_id not in (None, ""):
+        pid = str(raw_id).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pid):
+            return 400, {"error": "invalid project id"}
+    else:
+        pid = re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", label.lower())).strip("-")[:40].strip("-")
+        if not pid:
+            return 400, {"error": "could not derive project id from label"}
+    color = str(body.get("color") or "")
+    if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        return 400, {"error": "invalid color (want #rrggbb)"}
+    prefixes = body.get("prefixes") or []
+    if not isinstance(prefixes, list) or len(prefixes) > 10:
+        return 400, {"error": "prefixes must be a list of at most 10"}
+    clean_prefixes = []
+    for pref in prefixes:
+        p = str(pref).strip().lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", p):
+            return 400, {"error": f"invalid prefix: {pref!r}"}
+        if p not in clean_prefixes:
+            clean_prefixes.append(p)
+    with _REGISTRY_LOCK:
+        reg = load_registry()
+        if pid in {p["id"] for p in reg["projects"]}:
+            return 409, {"error": f"project id '{pid}' already exists"}
+        if not color:
+            palette = ["#6ea8ff", "#4cc9ff", "#35d99a", "#ffd479", "#ff9c9c",
+                       "#b7a6ff", "#f5a65b", "#7ee0d2", "#e8b4d8"]
+            color = palette[len(reg["projects"]) % len(palette)]
+        proj = {"id": pid, "label": label, "color": color.lower(), "prefixes": clean_prefixes}
+        reg["projects"].append(proj)
+        save_registry(reg)
+    return 200, {"ok": True, "project": proj}
+
+
+def set_project_archived(body):
+    """Archive/unarchive a registry project. Organizational only: jobs keep
+    their assignment and state; the UI stops offering the project."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    pid = str(body.get("project", ""))
+    archived = body.get("archived")
+    if not isinstance(archived, bool):
+        return 400, {"error": "archived must be boolean"}
+    with _REGISTRY_LOCK:
+        reg = load_registry()
+        proj = next((p for p in reg["projects"] if p["id"] == pid), None)
+        if not proj:
+            return 404, {"error": "unknown project"}
+        if archived:
+            defs = {p["id"]: p for p in reg["projects"]}
+            blockers = [
+                j["name"] for j in _all_jobs()
+                if not j["archived"] and j["enabled"]
+                and resolve_project(j["name"], reg, defs)["id"] == pid
+            ]
+            if blockers:
+                shown = ", ".join(blockers[:3]) + ("…" if len(blockers) > 3 else "")
+                return 409, {"error": f"shutdown the project first ({len(blockers)} enabled: {shown})"}
+        if archived:
+            proj["archived"] = True
+        else:
+            proj.pop("archived", None)
+        save_registry(reg)
+    return 200, {"ok": True, "project": pid, "archived": archived}
+
+
+def job_action(body):
+    """Per-job enable/disable/hide/unhide via the scheduler CLI (sanctioned)."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    name = str(body.get("name", ""))
+    action = str(body.get("action", ""))
+    if not JOB_NAME_RE.fullmatch(name):
+        return 400, {"error": "invalid job name"}
+    if action not in ("enable", "disable", "hide", "unhide"):
+        return 400, {"error": "invalid action"}
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    try:
+        row = conn.execute("SELECT archived FROM jobs WHERE name=?", (name,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return 404, {"error": "job not found"}
+    if action in ("enable", "disable") and row[0]:
+        return 409, {"error": "job is archived; unarchive first"}
+    r = subprocess.run(
+        [sys.executable, str(SCHED), action, name],
+        capture_output=True, text=True, timeout=30, cwd=str(BASE),
+    )
+    if r.returncode != 0:
+        return 502, {"error": ((r.stdout or "") + (r.stderr or "")).strip() or "scheduler CLI failed"}
+    return 200, {"ok": True, "name": name, "action": action}
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _daemon_proc():
+    """Best-effort lookup of the running `scheduler.py daemon` process."""
+    try:
+        pids = [n for n in os.listdir("/proc") if n.isdigit()]
+    except OSError:
+        return None
+    for name in pids:
+        try:
+            raw = Path(f"/proc/{name}/cmdline").read_bytes()
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        flat = " ".join(argv)
+        if "scheduler.py" not in flat or "daemon" not in argv:
+            continue
+        cli_workers = poll_s = None
+        if "--workers" in argv:
+            try:
+                cli_workers = int(argv[argv.index("--workers") + 1])
+            except (ValueError, IndexError):
+                pass
+        if "--poll" in argv:
+            try:
+                poll_s = int(argv[argv.index("--poll") + 1])
+            except (ValueError, IndexError):
+                pass
+        try:
+            start_ts = os.stat(f"/proc/{name}").st_mtime
+        except OSError:
+            start_ts = None
+        return {
+            "pid": int(name),
+            "cli_workers": cli_workers,
+            "poll_s": poll_s,
+            "start_ts": start_ts,
+        }
+    return None
+
+
+def daemon_payload():
+    """Daemon + worker-pool status for the frontend control panel.
+
+    `workers` is the effective limit (runtime setting override > CLI arg),
+    `busy` is the number of jobs currently marked running in the DB.
+    """
+    now = time.time()
+    proc = _daemon_proc()
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        setting_workers = None
+        try:
+            row = conn.execute("SELECT value FROM settings WHERE key='daemon_workers'").fetchone()
+            if row:
+                n = int(row["value"])
+                if MIN_WORKERS <= n <= MAX_WORKERS:
+                    setting_workers = n
+        except Exception:
+            pass
+        busy = conn.execute("SELECT COUNT(*) FROM jobs WHERE status='running'").fetchone()[0]
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM jobs WHERE enabled=1 AND status='pending' AND archived=0 "
+            "ORDER BY COALESCE(deferred_since, next_run_at) ASC, next_run_at ASC, id ASC"
+        )]
+    finally:
+        conn.close()
+    cli_workers = proc["cli_workers"] if proc else None
+    poll_s = proc["poll_s"] if proc else None
+    workers = setting_workers if setting_workers is not None else (cli_workers if cli_workers is not None else 10)
+    full = busy >= workers
+    deferred = []
+    for j in rows:
+        ds = j.get("deferred_since")
+        reason = j.get("deferred_reason")
+        dw = j.get("deferred_workers")
+        dbusy = j.get("deferred_busy")
+        nxt = _num(j.get("next_run_at"))
+        inferred = False
+        # Compatibility while an older daemon build is still running: it bumps
+        # a deferred job's next_run_at to poll_time + STAGGER_SECONDS every
+        # cycle. Treat near-future due jobs as deferred while the pool is full.
+        if ds is None and full and nxt and (now - 5) <= nxt <= (now + STAGGER_SECONDS + (poll_s or 10) + 5):
+            ds = max(0, nxt - STAGGER_SECONDS) or now
+            reason = "all_workers_busy"
+            dw = workers
+            dbusy = busy
+            inferred = True
+        if ds is None and not reason:
+            continue
+        if reason == "all_workers_busy":
+            reason_text = f"All {dw or workers} worker slots are busy ({dbusy or busy} running)"
+        else:
+            reason_text = reason or "Deferred by the scheduler"
+        deferred.append({
+            "id": j["id"],
+            "name": j["name"],
+            "deferred_since": ds,
+            "waiting_s": max(0, now - _num(ds)),
+            "reason": reason or "deferred",
+            "reason_text": reason_text,
+            "workers": dw or workers,
+            "busy": dbusy if dbusy is not None else busy,
+            "next_run_at": j.get("next_run_at"),
+            "inferred": inferred,
+        })
+    stale = False
+    if proc and proc.get("start_ts"):
+        try:
+            stale = proc["start_ts"] < SCHED.stat().st_mtime
+        except OSError:
+            stale = False
+    return {
+        "now": now,
+        "running": bool(proc),
+        "pid": proc["pid"] if proc else None,
+        "poll_s": poll_s if poll_s is not None else 10,
+        "cli_workers": cli_workers,
+        "setting_workers": setting_workers,
+        "workers": workers,
+        "busy": busy,
+        "free": max(0, workers - busy),
+        "deferred_count": len(deferred),
+        "deferred": deferred,
+        "stagger_s": STAGGER_SECONDS,
+        "min_workers": MIN_WORKERS,
+        "max_workers": MAX_WORKERS,
+        "daemon_stale": stale,
+    }
+
+
+def set_workers(body):
+    """Persist a daemon worker-limit change via the scheduler CLI."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected object"}
+    workers = body.get("workers")
+    if not isinstance(workers, int) or isinstance(workers, bool) or not MIN_WORKERS <= workers <= MAX_WORKERS:
+        return 400, {"error": f"workers must be an integer between {MIN_WORKERS} and {MAX_WORKERS}"}
+    r = subprocess.run(
+        [sys.executable, str(SCHED), "set-workers", str(workers)],
+        capture_output=True, text=True, timeout=30, cwd=str(BASE),
+    )
+    if r.returncode != 0:
+        return 502, {"error": ((r.stdout or "") + (r.stderr or "")).strip() or "set-workers failed"}
+    payload = daemon_payload()
+    payload.update({"ok": True, "out": ((r.stdout or "") + (r.stderr or "")).strip()})
+    return 200, payload
 
 
 def models_list():
@@ -528,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
-        if path not in ("/api/graph", "/api/timeline", "/api/models", "/api/projects"):
+        if path not in ("/api/graph", "/api/timeline", "/api/models", "/api/projects", "/api/daemon"):
             return self._json({"error": "unknown"}, 404)
         try:
             if path == "/api/graph":
@@ -537,6 +801,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(timeline())
             if path == "/api/projects":
                 return self._json(projects_payload())
+            if path == "/api/daemon":
+                return self._json(daemon_payload())
             models, default = models_list()
             return self._json({"models": models, "default_opencode": default, "count": len(models)})
         except Exception as e:  # keep the core untouched on any failure
@@ -544,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        if path not in ("/api/configure", "/api/projects/shutdown", "/api/projects/enable", "/api/projects/assign", "/api/loops/power"):
+        if path not in ("/api/configure", "/api/projects/shutdown", "/api/projects/enable", "/api/projects/assign", "/api/projects/create", "/api/projects/archive", "/api/jobs/action", "/api/loops/power", "/api/daemon/workers"):
             return self._json({"error": "unknown"}, 404)
         length = int(self.headers.get("Content-Length") or 0)
         if not 0 < length <= 32000:
@@ -558,12 +824,20 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/configure":
                 code, payload = configure_job(body)
+            elif path == "/api/daemon/workers":
+                code, payload = set_workers(body)
             elif path == "/api/projects/shutdown":
                 code, payload = project_action(body, "shutdown")
             elif path == "/api/projects/enable":
                 code, payload = project_action(body, "enable")
             elif path == "/api/loops/power":
                 code, payload = loop_power(body)
+            elif path == "/api/projects/create":
+                code, payload = create_project(body)
+            elif path == "/api/projects/archive":
+                code, payload = set_project_archived(body)
+            elif path == "/api/jobs/action":
+                code, payload = job_action(body)
             else:
                 code, payload = assign_project(body)
             return self._json(payload, code)

@@ -148,7 +148,35 @@ page groups every job by project with a per-job project dropdown
 (Auto = name rule, otherwise a manual override saved immediately via
 `POST /api/projects/assign`) and per-project Shutdown/Enable buttons
 (bulk `disable`/`enable` through the scheduler CLI, with a confirm
-modal; done one-shots are skipped on enable). The job modal's last-10-runs is a clickable table
+modal; done one-shots are skipped on enable). The **Configure** page is
+project administration only (registry table with prefixes/counts, a
+New-project form via `POST /api/projects/create`, View-tasks jump, bulk
+Shutdown, plus derived-bucket and override queues with per-job
+Enable/Disable/ArchiveUnarchive buttons) — there is deliberately no bulk
+enable in the UI; everyday per-task actions stay in Tasks, whose rows now
+show each job's project label. Projects themselves can be archived and
+unarchived (Configure → Archive/Unarchive, `POST /api/projects/archive`);
+archiving is organizational only — the project leaves the filter and
+dropdowns, its jobs keep their filing and state — and is refused (409)
+while the project still has enabled jobs: shutdown first, then archive. The job modal's last-10-runs is a clickable table
 (Started/Result/Duration/Check). Tasks hide archived jobs — Paused and
 Archived are distinct states (archived jobs stay visible, dimmed, in loop
 diagrams where they are structural).
+
+## Daemon worker pool + deferral visibility
+
+The **Live Agents** page now exposes a **Daemon worker pool** panel and the
+Tasks page shows a live worker-pool strip (busy/total slots, free slots,
+deferred count, poll interval). `/api/daemon` (sidecar, loopback 8790) reports
+the daemon process, CLI worker limit, persisted runtime override
+(`scheduler.py set-workers N` → `settings.daemon_workers`), busy count, and the
+deferred queue; `POST /api/daemon/workers` validates `1–100`, persists the
+setting via the scheduler CLI, and the daemon applies it on its next poll
+without a restart. If more jobs are due than there are free slots, each due job
+gets `deferred_since` / `deferred_reason=all_workers_busy` and stays due (not
+dropped), queued oldest-first; the Tasks page explains the reason per row and
+in a banner, the job modal shows the note, and the daemon starts at most one
+deferred job per poll as slots free. While an older daemon build is still
+running, `/api/daemon` infers the near-future bumped queue so deferrals are
+still visible, and flags `daemon_stale` when the running process predates the
+latest `scheduler.py` update.

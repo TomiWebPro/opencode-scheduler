@@ -7,7 +7,7 @@ import ProjectsView from './components/ProjectsView'
 import TimeView from './components/TimeView'
 import { isCronSchedule, isIntervalSchedule } from './cron'
 import { linkedWorkflows, workflowInProject } from './loops'
-import type { AgentsData, GraphData, Job, JournalEntry, ProjectInfo, ProjectsData, Run, TimelineData, View } from './types'
+import type { AgentsData, DaemonInfo, DeferredJob, GraphData, Job, JournalEntry, ProjectInfo, ProjectsData, Run, TimelineData, View } from './types'
 import { fmtDur } from './utils'
 
 type ModalState =
@@ -24,14 +24,147 @@ const JOURNAL_COLORS: Record<string, string> = {
   email_sent: 'var(--acc)',
 }
 
+function DaemonPanel({
+  daemon,
+  onChanged,
+  onToast,
+}: {
+  daemon: DaemonInfo | null
+  onChanged: () => void
+  onToast: (m: string) => void
+}) {
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    if (daemon) setDraft(String(daemon.workers))
+  }, [daemon?.workers])
+  if (!daemon) {
+    return <div className="card daemon-card dim">Loading daemon status…</div>
+  }
+  const min = daemon.min_workers ?? 1
+  const max = daemon.max_workers ?? 100
+  const n = Number(draft)
+  const valid = Number.isInteger(n) && n >= min && n <= max
+  const pct = daemon.workers ? Math.min(100, (daemon.busy / daemon.workers) * 100) : 0
+  async function apply() {
+    if (!valid) {
+      onToast(`Worker limit must be between ${min} and ${max}`)
+      return
+    }
+    setSaving(true)
+    try {
+      const r = await api.setWorkers(n)
+      if (r.error) {
+        onToast(r.error)
+      } else {
+        onToast(`Worker limit set to ${r.workers ?? n} — applies on the next daemon poll`)
+        onChanged()
+      }
+    } catch {
+      onToast('Failed to update worker limit')
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className="card daemon-card">
+      <div className="daemon-card-head">
+        <div>
+          <h3>Daemon worker pool</h3>
+          <p className="dim">
+            The scheduler daemon is a background process that checks for due tasks every{' '}
+            {daemon.poll_s}s and runs them in parallel, up to the worker limit. If every slot is
+            busy, due tasks are <strong>deferred</strong> (never dropped): they stay queued oldest-first
+            and start one-by-one as slots free.
+          </p>
+        </div>
+        <span className={`pill ${daemon.running ? 'okp' : 'errp'}`}>
+          {daemon.running ? `daemon pid ${daemon.pid}` : 'daemon down'}
+        </span>
+      </div>
+      <div className="daemon-stats">
+        <div>
+          <div className="n">
+            {daemon.busy}/{daemon.workers}
+          </div>
+          <div className="l">slots busy</div>
+        </div>
+        <div>
+          <div className="n">{daemon.free}</div>
+          <div className="l">free slots</div>
+        </div>
+        <div>
+          <div className={`n ${daemon.deferred_count ? 'warn-text' : ''}`}>{daemon.deferred_count}</div>
+          <div className="l">deferred tasks</div>
+        </div>
+        <div>
+          <div className="n">{daemon.poll_s}s</div>
+          <div className="l">poll interval</div>
+        </div>
+      </div>
+      <div className="pool-bar daemon-bar" aria-hidden="true">
+        <span style={{ width: `${pct}%` }} />
+      </div>
+      <div className="daemon-form">
+        <label htmlFor="daemon-workers">Max concurrent workers</label>
+        <input
+          id="daemon-workers"
+          type="number"
+          min={min}
+          max={max}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+        />
+        <button type="button" className="primary" disabled={saving || !valid || n === daemon.workers} onClick={() => void apply()}>
+          {saving ? 'Applying…' : 'Apply limit'}
+        </button>
+        <span className="dim daemon-form-hint">
+          Effective: {daemon.workers}
+          {daemon.setting_workers != null ? ' (runtime setting)' : ` (CLI default${daemon.cli_workers != null ? ` ${daemon.cli_workers}` : ''})`}
+          {' · '}allowed {min}–{max}. Applies on the next poll; lowering it lets current runs finish.
+        </span>
+      </div>
+      {daemon.daemon_stale && (
+        <div className="daemon-warn">
+          The running daemon process started before the last scheduler code update, so a saved limit
+          will only take effect after the daemon restarts. Restart it when the pool is idle so active
+          runs are not interrupted.
+        </div>
+      )}
+      {daemon.deferred.length > 0 && (
+        <div className="daemon-queue">
+          <div className="daemon-queue-head">Deferred queue (oldest first)</div>
+          <ol className="defer-list">
+            {daemon.deferred.map((d, idx) => (
+              <li key={d.id}>
+                <span className="mono">{d.name}</span>
+                <span className="dim">
+                  {' '}
+                  — {d.reason_text} · waiting {fmtDur(d.waiting_s)}
+                  {idx === 0 ? ' · next up' : ` · #${idx + 1}`}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   const [view, setView] = useState<View>('jobs')
   const [jobs, setJobs] = useState<Job[]>([])
   const [agents, setAgents] = useState<AgentsData | null>(null)
+  const [daemon, setDaemon] = useState<DaemonInfo | null>(null)
   const [graph, setGraph] = useState<GraphData | null>(null)
   const [timeline, setTimeline] = useState<TimelineData | null>(null)
   const [projectsData, setProjectsData] = useState<ProjectsData | null>(null)
   const [selProject, setSelProject] = useState('')
+  const [taskSchedule, setTaskSchedule] = useState<'all' | 'once' | 'cron' | 'every'>('all')
+  const [taskStatus, setTaskStatus] = useState<'all' | 'running' | 'pending' | 'paused' | 'done' | 'archived'>('all')
+  const [taskBackend, setTaskBackend] = useState<'all' | 'opencode' | 'codex'>('all')
+  const [taskSort, setTaskSort] = useState<'default' | 'name' | 'status' | 'next' | 'last'>('default')
   const assignmentMap = useMemo(
     () =>
       new Map(
@@ -42,6 +175,13 @@ export default function App() {
       ),
     [projectsData],
   )
+  // Archiving the selected project clears the filter (it leaves the dropdown).
+  useEffect(() => {
+    if (selProject && projectsData?.projects.find((p) => p.id === selProject)?.archived) {
+      setSelProject('')
+    }
+  }, [projectsData, selProject])
+
   const [runs, setRuns] = useState<Run[]>([])
   const [journal, setJournal] = useState<JournalEntry[]>([])
   const [modal, setModal] = useState<ModalState>(null)
@@ -98,6 +238,9 @@ export default function App() {
     try {
       setProjectsData(await api.projects())
     } catch {}
+    try {
+      setDaemon(await api.daemon())
+    } catch {}
   }, [])
 
   useEffect(() => {
@@ -138,6 +281,21 @@ export default function App() {
     })
   }
 
+  function archiveJob(n: string) {
+    if (!confirm(`Archive task "${n}"? It leaves Tasks (history kept) and can be unarchived from the Archived filter.`)) return
+    void api.jobAction(n, 'hide').then((r) => {
+      toast(r.ok ? `Archived ${n}` : r.error || 'Archive failed')
+      refresh()
+    })
+  }
+
+  function unarchiveJob(n: string) {
+    void api.jobAction(n, 'unhide').then((r) => {
+      toast(r.ok ? `Unarchived ${n}` : r.error || 'Unarchive failed')
+      refresh()
+    })
+  }
+
   function showRuns(_jobId: number) {
     // Original webui.py clicked nav index 1 (Agents) by mistake; go to Runs here.
     setView('runs')
@@ -159,8 +317,45 @@ export default function App() {
   // Archived jobs are hidden from Tasks (Paused is a separate, visible state).
   // A selected project further narrows every view to that project's jobs.
   const visibleJobs = jobs.filter(
-    (j) => !j.archived && (!selProject || assignmentMap.get(j.id) === selProject),
+    (j) => !j.archived && j.status !== 'done' && (!selProject || assignmentMap.get(j.id) === selProject),
   )
+  const taskStatusOf = (j: Job) =>
+    j.running ? 'running' : j.status === 'done' ? 'done' : j.enabled ? 'pending' : 'paused'
+  const STATUS_RANK: Record<string, number> = { running: 0, pending: 1, paused: 2, done: 3 }
+  // Pool depends on the status filter: archived/done jobs only enter the
+  // list when explicitly selected (payload is ?all=1, so they are present).
+  const taskPool = jobs.filter((j) => {
+    if (selProject && assignmentMap.get(j.id) !== selProject) return false
+    if (taskStatus === 'archived') return !!j.archived
+    if (j.archived) return false
+    if (taskStatus === 'done') return j.status === 'done'
+    return j.status !== 'done'
+  })
+  const filteredJobs = taskPool
+    .filter((j) => {
+      if (taskSchedule === 'once' && j.schedule !== '@once') return false
+      if (taskSchedule === 'cron' && !isCronSchedule(j.schedule)) return false
+      if (taskSchedule === 'every' && !isIntervalSchedule(j.schedule)) return false
+      if (
+        taskStatus !== 'all' &&
+        taskStatus !== 'archived' &&
+        taskStatus !== 'done' &&
+        taskStatusOf(j) !== taskStatus
+      )
+        return false
+      if (taskBackend !== 'all' && j.backend !== taskBackend) return false
+      return true
+    })
+    .sort((a, b) => {
+      if (taskSort === 'name') return a.name.localeCompare(b.name)
+      if (taskSort === 'status')
+        return STATUS_RANK[taskStatusOf(a)] - STATUS_RANK[taskStatusOf(b)] || a.name.localeCompare(b.name)
+      if (taskSort === 'next')
+        return (a.next_run_at ?? Infinity) - (b.next_run_at ?? Infinity) || a.name.localeCompare(b.name)
+      if (taskSort === 'last')
+        return (b.last_run_at ?? 0) - (a.last_run_at ?? 0) || a.name.localeCompare(b.name)
+      return 0
+    })
   const on = visibleJobs.filter((j) => j.enabled)
   const running = visibleJobs.filter((j) => j.running)
   const failed = visibleJobs.filter(
@@ -184,6 +379,13 @@ export default function App() {
     return job ? assignmentMap.get(job.id) === selProject : false
   })
   const agentCount = selProject ? agentsShown.length : (agents?.counts?.total ?? 0)
+  // Single worker-pool source of truth: /api/daemon (busy = DB running jobs).
+  const deferredJobs: DeferredJob[] = daemon?.deferred ?? []
+  const deferredByName = new Map(deferredJobs.map((d) => [d.name, d]))
+  const totalRunning = jobs.filter((j) => j.running || j.status === 'running').length
+  const poolWorkers = daemon?.workers ?? 0
+  const poolBusy = daemon?.busy ?? totalRunning
+  const poolFree = daemon?.free ?? Math.max(0, poolWorkers - poolBusy)
   const shownRuns = selProject ? runs.filter((r) => assignmentMap.get(r.job_id) === selProject) : runs
   const shownJournal = selProject
     ? journal.filter((e) => {
@@ -218,7 +420,9 @@ export default function App() {
             onChange={(e) => setSelProject(e.target.value)}
           >
             <option value="">All projects</option>
-            {(projectsData?.projects ?? []).map((p) => (
+            {(projectsData?.projects ?? [])
+              .filter((p) => !p.archived)
+              .map((p) => (
               <option key={p.id} value={p.id}>
                 {p.label} ({p.jobs_count})
               </option>
@@ -230,16 +434,12 @@ export default function App() {
               <span className="dim mono">
                 {selInfo.jobs_count} jobs · {selInfo.enabled_count} enabled · {selInfo.running_count} running
               </span>
-              {selInfo.enabled_count > 0 ? (
+              {selInfo.enabled_count > 0 && (
                 <button
                   className="danger-btn"
                   onClick={() => setModal({ type: 'project-action', action: 'shutdown', project: selInfo })}
                 >
                   Shutdown {selInfo.label}
-                </button>
-              ) : (
-                <button onClick={() => setModal({ type: 'project-action', action: 'enable', project: selInfo })}>
-                  Enable {selInfo.label}
                 </button>
               )}
             </>
@@ -256,9 +456,9 @@ export default function App() {
             Time <span className="pill run" style={{ marginLeft: 4 }}>{cronCount}</span>
           </button>
           <button className={view === 'projects' ? 'on' : ''} onClick={() => setView('projects')}>
-            Projects{' '}
+            Configure{' '}
             <span className="pill run" style={{ marginLeft: 4 }}>
-              {projectsData?.projects.length ?? 0}
+              {projectsData?.projects.filter((p) => !p.archived).length ?? 0}
             </span>
           </button>
           <button className={view === 'agents' ? 'on' : ''} onClick={() => setView('agents')}>
@@ -279,7 +479,8 @@ export default function App() {
                 [
                   ['Tasks', visibleJobs.length],
                   ['Active', on.length],
-                  ['Running now', running.length],
+                  ['Running now', totalRunning],
+                  ['Deferred', deferredJobs.length],
                   ['Last failures', failed.length],
                 ] as [string, number][]
               ).map(([l, n]) => (
@@ -288,6 +489,149 @@ export default function App() {
                   <div className="l">{l}</div>
                 </div>
               ))}
+            </div>
+            <div className="pool-strip" role="status">
+              <div className="pool-strip-main">
+                <span className="pool-strip-label">Worker pool</span>
+                <span className="mono">
+                  <strong>{poolBusy}</strong> / {poolWorkers || '?'} slots busy
+                </span>
+                <span className="pool-strip-sep">·</span>
+                <span className="mono">{poolFree} free</span>
+                <span className="pool-strip-sep">·</span>
+                <span className={`mono ${deferredJobs.length ? 'warn-text' : ''}`}>
+                  {deferredJobs.length} deferred
+                </span>
+                {daemon && (
+                  <>
+                    <span className="pool-strip-sep">·</span>
+                    <span className="dim mono">poll {daemon.poll_s}s</span>
+                  </>
+                )}
+              </div>
+              <div className="pool-strip-bar" aria-hidden="true">
+                <span
+                  style={{
+                    width: `${poolWorkers ? Math.min(100, (poolBusy / poolWorkers) * 100) : 0}%`,
+                  }}
+                />
+              </div>
+              <span className="dim pool-strip-hint">
+                {poolBusy} running of {totalRunning} live task{totalRunning === 1 ? '' : 's'} · max{' '}
+                {poolWorkers} concurrent · change limit in{' '}
+                <button type="button" className="linklike" onClick={() => setView('agents')}>
+                  Live Agents
+                </button>
+              </span>
+            </div>
+            {deferredJobs.length > 0 && (
+              <div className="defer-banner" role="alert">
+                <div className="defer-banner-head">
+                  <span className="pill warnp">Deferred</span>
+                  <strong>
+                    {deferredJobs.length} task{deferredJobs.length === 1 ? '' : 's'} waiting for a free
+                    worker slot
+                  </strong>
+                </div>
+                <p>
+                  All <strong>{poolWorkers}</strong> worker slots are busy ({poolBusy} running). Deferred
+                  tasks are not lost: they stay due and are queued oldest-first. As soon as a slot frees,
+                  the oldest deferred task starts (at most one deferred task per scheduler poll, so a
+                  backlog does not fire all at once).
+                </p>
+                <ol className="defer-list">
+                  {deferredJobs.map((d, idx) => (
+                    <li key={d.id}>
+                      <button
+                        type="button"
+                        className="linklike"
+                        onClick={() => {
+                          const job = jobs.find((j) => j.name === d.name)
+                          if (job) setModal({ type: 'job', job })
+                        }}
+                      >
+                        {d.name}
+                      </button>
+                      <span className="dim">
+                        {' '}
+                        — {d.reason_text} · waiting {fmtDur(d.waiting_s)}
+                        {idx === 0 ? ' · next up' : ` · queue #${idx + 1}`}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+                <div className="dim defer-banner-foot">
+                  Increase the worker limit in{' '}
+                  <button type="button" className="linklike" onClick={() => setView('agents')}>
+                    Live Agents
+                  </button>{' '}
+                  to drain the queue faster, or pause low-priority tasks.
+                </div>
+              </div>
+            )}
+            <div className="task-tools">
+              <select
+                value={taskSchedule}
+                onChange={(e) => setTaskSchedule(e.target.value as typeof taskSchedule)}
+                aria-label="Filter by schedule"
+              >
+                <option value="all">All schedules</option>
+                <option value="once">Runs once</option>
+                <option value="cron">Cron</option>
+                <option value="every">Every interval</option>
+              </select>
+              <select
+                value={taskStatus}
+                onChange={(e) => setTaskStatus(e.target.value as typeof taskStatus)}
+                aria-label="Filter by status"
+              >
+                <option value="all">All statuses</option>
+                <option value="running">Running</option>
+                <option value="pending">Pending (enabled)</option>
+                <option value="paused">Paused (disabled)</option>
+                <option value="done">Done</option>
+                <option value="archived">Archived</option>
+              </select>
+              <select
+                value={taskBackend}
+                onChange={(e) => setTaskBackend(e.target.value as typeof taskBackend)}
+                aria-label="Filter by backend"
+              >
+                <option value="all">All backends</option>
+                <option value="opencode">OpenCode</option>
+                <option value="codex">Codex</option>
+              </select>
+              <select
+                value={taskSort}
+                onChange={(e) => setTaskSort(e.target.value as typeof taskSort)}
+                aria-label="Sort tasks"
+              >
+                <option value="default">Sort: default</option>
+                <option value="name">Sort: name</option>
+                <option value="status">Sort: status</option>
+                <option value="next">Sort: next run</option>
+                <option value="last">Sort: last run</option>
+              </select>
+              <span className="dim mono task-count">
+                {filteredJobs.length} of {taskPool.length} {taskStatus === 'archived' ? 'archived' : 'tasks'}
+              </span>
+              {(taskSchedule !== 'all' ||
+                taskStatus !== 'all' ||
+                taskBackend !== 'all' ||
+                taskSort !== 'default') && (
+                <button
+                  type="button"
+                  className="rowact"
+                  onClick={() => {
+                    setTaskSchedule('all')
+                    setTaskStatus('all')
+                    setTaskBackend('all')
+                    setTaskSort('default')
+                  }}
+                >
+                  Clear
+                </button>
+              )}
             </div>
             <div className="card">
               <table>
@@ -303,9 +647,12 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleJobs.length ? (
-                    visibleJobs.map((j) => {
+                  {filteredJobs.length ? (
+                    filteredJobs.map((j) => {
                       const lr = j.last_result
+                      const proj = projectsData?.projects.find(
+                        (p) => p.id === assignmentMap.get(j.id),
+                      )
                       return (
                         <tr key={j.id}>
                           <td>
@@ -315,12 +662,24 @@ export default function App() {
                             <div className="dim mono" style={{ fontSize: 11 }}>
                               #{j.id} · {j.backend === 'codex' ? 'Codex' : 'OpenCode'}
                               {j.model ? ` · ${String(j.model).split('/').pop()}` : ''}
+                              {proj && (
+                                <>
+                                  {' · '}
+                                  <span
+                                    className="pw-dot"
+                                    style={{ background: proj.color, marginRight: 4 }}
+                                  />
+                                  {proj.label}
+                                </>
+                              )}
                             </div>
                           </td>
                           <td className="mono">{j.schedule}</td>
                           <td>
                             {j.running ? (
                               <Pill status="running" />
+                            ) : deferredByName.has(j.name) ? (
+                              <Pill status="deferred" />
                             ) : j.archived ? (
                               <Pill status="archived" />
                             ) : j.status === 'done' ? (
@@ -340,7 +699,15 @@ export default function App() {
                           </td>
                           <td>
                             {j.enabled ? (
-                              <span className="mono">{j.next_in || '—'}</span>
+                              <>
+                                <span className="mono">{j.next_in || '—'}</span>
+                                {deferredByName.has(j.name) && (
+                                  <div className="defer-cell">
+                                    {deferredByName.get(j.name)!.reason_text} · waiting{' '}
+                                    {fmtDur(deferredByName.get(j.name)!.waiting_s)}
+                                  </div>
+                                )}
+                              </>
                             ) : (
                               <span className="dim">paused</span>
                             )}
@@ -362,26 +729,38 @@ export default function App() {
                             )}
                           </td>
                           <td className="rowbtns" style={{ whiteSpace: 'nowrap' }}>
-                            <button
-                              onClick={() =>
-                                void act(j.name, 'run-now').then((r) => {
-                                  toast(r.out || 'Triggered')
-                                  refresh()
-                                })
-                              }
-                            >
-                              Run now
-                            </button>
-                            <button
-                              onClick={() =>
-                                void act(j.name, j.enabled ? 'disable' : 'enable').then(refresh)
-                              }
-                            >
-                              {j.enabled ? 'Pause' : 'Resume'}
-                            </button>
-                            <button className="danger" onClick={() => delJob(j.name)}>
-                              Delete
-                            </button>
+                            {j.archived ? (
+                              <>
+                                <button onClick={() => unarchiveJob(j.name)}>Unarchive</button>
+                                <button className="danger" onClick={() => delJob(j.name)}>
+                                  Delete
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  onClick={() =>
+                                    void act(j.name, 'run-now').then((r) => {
+                                      toast(r.out || 'Triggered')
+                                      refresh()
+                                    })
+                                  }
+                                >
+                                  Run now
+                                </button>
+                                <button
+                                  onClick={() =>
+                                    void act(j.name, j.enabled ? 'disable' : 'enable').then(refresh)
+                                  }
+                                >
+                                  {j.enabled ? 'Pause' : 'Resume'}
+                                </button>
+                                {!j.running && <button onClick={() => archiveJob(j.name)}>Archive</button>}
+                                <button className="danger" onClick={() => delJob(j.name)}>
+                                  Delete
+                                </button>
+                              </>
+                            )}
                           </td>
                         </tr>
                       )
@@ -389,7 +768,7 @@ export default function App() {
                   ) : (
                     <tr>
                       <td colSpan={7} className="dim empty">
-                        No tasks yet
+                        {taskPool.length ? 'No tasks match these filters' : 'No tasks yet'}
                       </td>
                     </tr>
                   )}
@@ -424,16 +803,24 @@ export default function App() {
           <ProjectsView
             graph={graph}
             projectsData={projectsData}
-            selProject={selProject || undefined}
             onChanged={refresh}
             onToast={toast}
             onProjectAction={(action, project) => setModal({ type: 'project-action', action, project })}
+            onViewProject={(id) => {
+              setSelProject(id)
+              setView('jobs')
+            }}
             onOpenJobId={openGraphJob}
           />
         )}
 
         {view === 'agents' && (
           <section className="view on">
+            <DaemonPanel
+              daemon={daemon}
+              onChanged={refresh}
+              onToast={toast}
+            />
             <div className="stats">
               {(
                 [
@@ -647,6 +1034,7 @@ export default function App() {
           projectLabel={projectFor(modal.job.id)?.label}
           projectOverride={projectsData?.overrides[modal.job.name] ?? null}
           projects={projectsData?.projects}
+          deferred={deferredByName.get(modal.job.name)}
         />
       )}
       {modal?.type === 'report' && <ReportModal id={modal.id} onClose={() => setModal(null)} />}

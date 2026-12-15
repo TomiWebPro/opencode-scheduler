@@ -26,6 +26,10 @@ export interface Job {
   last_run_at?: number | null
   last_ago?: string | null
   last_result?: LastResult | null
+  deferred_since?: number | null
+  deferred_reason?: string | null
+  deferred_workers?: number | null
+  deferred_busy?: number | null
 }
 
 export interface Run {
@@ -149,7 +153,9 @@ export interface ProjectInfo {
   id: string
   label: string
   color: string
+  prefixes?: string[]
   derived?: boolean
+  archived?: boolean
   jobs_count: number
   enabled_count: number
   running_count: number
@@ -174,6 +180,26 @@ export interface ProjectActionResult {
   error?: string
 }
 
+export interface CreateProjectBody {
+  label: string
+  id?: string
+  color?: string
+  prefixes?: string[]
+}
+
+export interface CreateProjectResult {
+  ok?: boolean
+  project?: { id: string; label: string; color: string; prefixes?: string[] }
+  error?: string
+}
+
+export interface JobActionResult {
+  ok?: boolean
+  name?: string
+  action?: string
+  error?: string
+}
+
 export interface LoopPowerBody {
   state: 'on' | 'off'
   members: number[]
@@ -191,6 +217,40 @@ export interface LoopPowerResult {
   running_now?: string[]
   skipped_archived?: string[]
   failed?: { name: string; out: string }[]
+  error?: string
+}
+
+export interface DeferredJob {
+  id: number
+  name: string
+  deferred_since: number | null
+  waiting_s: number
+  reason: string
+  reason_text: string
+  workers: number
+  busy: number
+  next_run_at?: number | null
+  inferred?: boolean
+}
+
+export interface DaemonInfo {
+  now?: number
+  running?: boolean
+  pid?: number | null
+  poll_s: number
+  cli_workers?: number | null
+  setting_workers?: number | null
+  workers: number
+  busy: number
+  free: number
+  deferred_count: number
+  deferred: DeferredJob[]
+  stagger_s?: number
+  min_workers?: number
+  max_workers?: number
+  daemon_stale?: boolean
+  ok?: boolean
+  out?: string
   error?: string
 }
 export type ScheduleKind = 'cron' | 'every' | 'once'

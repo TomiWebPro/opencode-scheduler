@@ -86,6 +86,11 @@ CREATE TABLE IF NOT EXISTS job_links (
 );
 CREATE INDEX IF NOT EXISTS idx_job_links_parent ON job_links(parent_id);
 CREATE INDEX IF NOT EXISTS idx_job_links_child ON job_links(child_id);
+-- Small key/value store for runtime daemon settings (e.g. daemon_workers).
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -118,10 +123,52 @@ def ensure_schema():
         conn.execute("ALTER TABLE jobs ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
     # Serialize the backend migration across CLI and daemon startups.
     conn.execute("BEGIN IMMEDIATE")
-    if "backend" not in {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}:
+    job_cols = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    if "backend" not in job_cols:
         conn.execute("ALTER TABLE jobs ADD COLUMN backend TEXT NOT NULL DEFAULT 'opencode'")
+    # Deferral audit fields: set when a due job is skipped because every
+    # worker slot is busy, cleared when it is dispatched/paused/reset.
+    for col, decl in (
+        ("deferred_since", "REAL"),
+        ("deferred_reason", "TEXT"),
+        ("deferred_workers", "INTEGER"),
+        ("deferred_busy", "INTEGER"),
+    ):
+        if col not in job_cols:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {decl}")
     conn.commit()
     conn.close()
+
+
+MIN_WORKERS = 1
+MAX_WORKERS = 100
+DAEMON_WORKERS_KEY = "daemon_workers"
+
+
+def get_setting(conn, key, default=None):
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        return default
+    return row["value"] if row else default
+
+
+def set_setting(conn, key, value):
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, str(value)),
+    )
+
+
+def get_daemon_workers_setting(conn):
+    """Runtime worker-limit override, or None when unset/invalid."""
+    raw = get_setting(conn, DAEMON_WORKERS_KEY)
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return n if MIN_WORKERS <= n <= MAX_WORKERS else None
 
 
 BACKENDS = ("opencode", "codex")
@@ -213,7 +260,9 @@ def trigger_dependents(conn, parent_job, final):
             continue
         # Re-arm one-shot/done children so chains are reusable.
         conn.execute(
-            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1 WHERE id=?",
+            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1, "
+            "deferred_since=NULL, deferred_reason=NULL, deferred_workers=NULL, "
+            "deferred_busy=NULL WHERE id=?",
             (now, child["id"]),
         )
         fired.append(child["name"])
@@ -713,7 +762,11 @@ def execute_job(job_id):
     except Exception as e:
         log_event("job_error", job_id=job_id, error=str(e))
         traceback.print_exc()
-        conn.execute("UPDATE jobs SET status='pending' WHERE id=?", (job_id,))
+        conn.execute(
+            "UPDATE jobs SET status='pending', deferred_since=NULL, deferred_reason=NULL, "
+            "deferred_workers=NULL, deferred_busy=NULL WHERE id=?",
+            (job_id,),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -746,11 +799,26 @@ def _execute_job_inner(conn, job_id):
     # when we captured one, so the run continues instead of starting over.
     code, session_id, output = None, None, ""
     attempt_limit = 1 if job["backend"] == "codex" else MAX_ATTEMPTS
+    total_timeout = job["timeout_s"] or 10800
+    deadline = started + total_timeout
     # Codex handles transport retries itself. Avoid replaying an entire task.
     for attempt in range(1, attempt_limit + 1):
+        # If self_heal/another process finalized this run while we were
+        # between attempts, stop: never overwrite an ABORTED run or re-fire
+        # its chain from a stale worker thread.
+        cur_run = conn.execute(
+            "SELECT status, finished_at FROM runs WHERE id=?", (run_id,)
+        ).fetchone()
+        if not cur_run or cur_run["status"] != "running" or cur_run["finished_at"] is not None:
+            log_event("run_aborted_externally", job=job["name"], run=run_id)
+            return
         title = f"{job['name']}-{ts}" + (f"-retry{attempt}" if attempt > 1 else "")
         cmd = build_cmd(compose_message(job), job, title)
         if attempt > 1 and session_id:
+            if deadline - time.time() <= RETRY_DELAY_S + 30:
+                log_event("run_retry_skipped", job=job["name"], run=run_id,
+                          reason="insufficient time budget")
+                break
             cmd = _with_resume_session(cmd, session_id)
             with open(log_path, "a") as logf:
                 logf.write(f"\n[retry] attempt {attempt}/{MAX_ATTEMPTS} after transient error; "
@@ -759,8 +827,16 @@ def _execute_job_inner(conn, job_id):
             time.sleep(RETRY_DELAY_S)
             log_event("run_retry", job=job["name"], run=run_id, attempt=attempt,
                       resume_session=bool(session_id))
+        # Each attempt shares the ONE job timeout budget: a retry must not
+        # restart the clock and outlive timeout_s (which made self_heal mark
+        # the run ABORTED while the retry thread kept burning a worker slot).
+        attempt_timeout = int(deadline - time.time())
+        if attempt_timeout < 5:
+            log_event("run_retry_skipped", job=job["name"], run=run_id,
+                      reason="time budget exhausted")
+            break
         code, session_id, output = run_agent(
-            cmd, log_path, timeout=job["timeout_s"], cwd=run_cwd, append=(attempt > 1)
+            cmd, log_path, timeout=attempt_timeout, cwd=run_cwd, append=(attempt > 1)
         )
         log_event("task_finished", job=job["name"], run=run_id, exit_code=code,
                   session=session_id, duration_s=round(time.time() - started, 1),
@@ -769,6 +845,14 @@ def _execute_job_inner(conn, job_id):
             break
         if attempt >= attempt_limit or not _is_transient_failure(log_path):
             break
+
+    # Guard against finalizing a run that self_heal already aborted.
+    cur_run = conn.execute(
+        "SELECT status, finished_at FROM runs WHERE id=?", (run_id,)
+    ).fetchone()
+    if not cur_run or cur_run["status"] != "running" or cur_run["finished_at"] is not None:
+        log_event("run_aborted_externally", job=job["name"], run=run_id)
+        return
 
     # --- optional verifier task ---
     # Quarantine: if the last 3 finished runs of this job all failed their
@@ -801,7 +885,8 @@ def _execute_job_inner(conn, job_id):
             f"TASK OUTPUT (tail):\n{(output or '')[-8000:]}"
         )
         c_log = str(LOG_DIR / f"{job['name']}-{ts}-check.log")
-        check_timeout = max(job["timeout_s"], 120)  # at least 2 min for verification
+        check_timeout = max(30, min(total_timeout,
+                                    int(deadline - time.time())))  # share run budget
         check_cmd = build_cmd(full_prompt, job, f"{job['name']}-{ts}-check")
         _, check_session, check_output = run_agent(
             check_cmd, c_log, timeout=check_timeout, cwd=run_cwd
@@ -867,13 +952,17 @@ def _execute_job_inner(conn, job_id):
     nxt = compute_next_run(dict(job, last_run_at=finished))
     if nxt is None:
         conn.execute(
-            "UPDATE jobs SET last_run_at=?, next_run_at=?, enabled=0, status='done' WHERE id=?",
+            "UPDATE jobs SET last_run_at=?, next_run_at=?, enabled=0, status='done', "
+            "deferred_since=NULL, deferred_reason=NULL, deferred_workers=NULL, "
+            "deferred_busy=NULL WHERE id=?",
             (finished, finished, job_id),
         )
         log_event("job_completed_once", job=job["name"])
     else:
         conn.execute(
-            "UPDATE jobs SET last_run_at=?, next_run_at=?, status='pending' WHERE id=?",
+            "UPDATE jobs SET last_run_at=?, next_run_at=?, status='pending', "
+            "deferred_since=NULL, deferred_reason=NULL, deferred_workers=NULL, "
+            "deferred_busy=NULL WHERE id=?",
             (finished, nxt, job_id),
         )
     conn.commit()
@@ -954,11 +1043,19 @@ class Runner:
     def __init__(self, workers):
         self.workers = workers
         self.threads = []
+        self.job_threads = {}  # job_id -> live worker thread
         self.submitted_at = {}  # job_id -> timestamp of last submit
 
     def busy(self):
         self.threads[:] = [t for t in self.threads if t.is_alive()]
+        self.job_threads = {jid: t for jid, t in self.job_threads.items()
+                            if t.is_alive()}
         return len(self.threads)
+
+    def active_job_ids(self):
+        """Jobs with a live worker thread in this daemon."""
+        self.busy()
+        return set(self.job_threads)
 
     def submit(self, job_id):
         self.submitted_at[job_id] = time.time()
@@ -969,6 +1066,7 @@ class Runner:
         t = threading.Thread(target=execute_job, args=(job_id,), daemon=True)
         t.start()
         self.threads.append(t)
+        self.job_threads[job_id] = t
 
     def just_submitted(self, job_id, window_s=120):
         return time.time() - self.submitted_at.get(job_id, 0) < window_s
@@ -1028,7 +1126,7 @@ def _job_in_cycle(conn, job_id):
     return False
 
 
-def self_heal(conn, now, just_submitted=None):
+def self_heal(conn, now, just_submitted=None, active_jobs=None):
     """Repair run/job records stranded by daemon crashes or mid-run kills.
 
     - runs that logged a finish (finished_at set) but are still status='running'
@@ -1059,6 +1157,12 @@ def self_heal(conn, now, just_submitted=None):
     orphan_fired = {}  # job_id -> children re-armed by this heal
     live_jobs = _live_job_names()
     for j in conn.execute("SELECT id, name, timeout_s FROM jobs").fetchall():
+        if active_jobs and j["id"] in active_jobs:
+            # The daemon still has a live worker thread for this job (e.g. a
+            # retry attempt is running), so it is not an orphan. Never abort
+            # a run out from under a live worker: the old thread keeps its
+            # worker slot while the DB says the run is gone, leaking capacity.
+            continue
         grace = (j["timeout_s"] or 10800) + 180
         for r in conn.execute(
             "SELECT id, started_at FROM runs "
@@ -1066,11 +1170,12 @@ def self_heal(conn, now, just_submitted=None):
             (j["id"],),
         ).fetchall():
             age = now - (r["started_at"] or now)
-            # A retry sleeps ~90s with no child process, so only trust a
-            # missing process for relatively young runs. Older runs are
-            # covered by the timeout rule below (and the relay watchdog).
-            dead_proc = (DEAD_PROC_GRACE_S < age < DEAD_PROC_MAX_AGE_S
-                         and j["name"] not in live_jobs)
+            # A retry sleeps ~90s with no child process, hence the grace
+            # window; beyond that a missing process means the run was killed
+            # (daemon restart, OOM, manual kill) regardless of run age. Older
+            # code capped this at 900s, which left 30m+ runs stuck 'running'
+            # for hours after a daemon restart instead of recovering them.
+            dead_proc = DEAD_PROC_GRACE_S < age and j["name"] not in live_jobs
             timed_out = age > grace
             if not (dead_proc or timed_out):
                 continue
@@ -1123,7 +1228,9 @@ def self_heal(conn, now, just_submitted=None):
         # parent are parked at creation (next_run far in the future), so the
         # next_run_at reset is essential or they never actually retry.
         conn.execute(
-            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1 WHERE id=?",
+            "UPDATE jobs SET status='pending', next_run_at=?, enabled=1, "
+            "deferred_since=NULL, deferred_reason=NULL, deferred_workers=NULL, "
+            "deferred_busy=NULL WHERE id=?",
             (now, j["id"]),
         )
         repairs.append(f"job#{j['id']} {j['name']} -> pending")
@@ -1168,9 +1275,16 @@ def daemon_loop(poll, workers):
     LOG_DIR.mkdir(exist_ok=True)
     prune_logs()  # startup prune
     _last_prune_day = datetime.now().date()
-    runner = Runner(workers)
-    log_event("daemon_started", poll=poll, workers=workers)
-    print(f"scheduler daemon started (poll={poll}s, workers={workers}) db={DB_PATH}")
+    # A runtime setting (set from the WebUI / `set-workers`) overrides the
+    # CLI --workers value and takes effect on the next loop without a restart.
+    conn = db()
+    override = get_daemon_workers_setting(conn)
+    conn.close()
+    effective_workers = override or workers
+    runner = Runner(effective_workers)
+    log_event("daemon_started", poll=poll, workers=effective_workers,
+              cli_workers=workers, runtime_override=override)
+    print(f"scheduler daemon started (poll={poll}s, workers={effective_workers}) db={DB_PATH}")
     # self-heal at startup (catches leftovers from a previous crashed instance).
     try:
         c = db()
@@ -1182,36 +1296,75 @@ def daemon_loop(poll, workers):
         try:
             runner.threads[:] = [t for t in runner.threads if t.is_alive()]
             conn = db()
+            # Pick up live worker-limit changes from the settings table.
+            new_override = get_daemon_workers_setting(conn)
+            new_workers = new_override or workers
+            if new_workers != effective_workers:
+                old_workers = effective_workers
+                effective_workers = new_workers
+                runner.workers = effective_workers
+                log_event("daemon_workers_changed", old=old_workers,
+                          workers=effective_workers, source="runtime_setting")
+                print(f"[{datetime.now():%H:%M:%S}] worker limit changed "
+                      f"{old_workers} -> {effective_workers}")
             # heal FIRST so a job dispatched below is never reaped in the same
             # iteration before its worker thread inserts the run row.
             try:
-                self_heal(conn, time.time(), runner.just_submitted)
+                self_heal(conn, time.time(), runner.just_submitted,
+                          active_jobs=runner.active_job_ids())
             except Exception as e:
                 print(f"self-heal error: {e}", file=sys.stderr)
+            # If the worker limit was lowered below the number already running,
+            # existing runs are left alone and new ones wait until busy < limit.
+            busy = runner.busy()
+            # FIFO fairness: earliest due time first, oldest id breaks ties.
+            # Deferred jobs stay due (next_run_at is not bumped into the
+            # future) so they are first in line when a slot frees.
             due = conn.execute(
-                "SELECT id FROM jobs WHERE enabled=1 AND status='pending' AND next_run_at<=?"
-                " AND name NOT LIKE 'calc-%'",
+                "SELECT id, name, deferred_since, next_run_at FROM jobs "
+                "WHERE enabled=1 AND status='pending' AND next_run_at<=? "
+                "AND name NOT LIKE 'calc-%' "
+                "ORDER BY next_run_at ASC, id ASC",
                 (time.time(),),
             ).fetchall()
+            dispatched_deferred = False
             for row in due:
-                if runner.busy() >= workers:
-                    # More than `workers` jobs already running: don't start this
-                    # one now. Delay it by STAGGER_SECONDS so a burst of due jobs
-                    # is spread out (waves of `workers`) instead of all firing at
-                    # once. It stays 'pending' and is reconsidered next poll.
+                if dispatched_deferred:
+                    # Never burst a backlog of deferred jobs: start only the
+                    # oldest one per poll; remaining ones stay queued.
+                    break
+                busy = runner.busy()
+                if busy >= effective_workers:
+                    # Every worker slot is occupied: defer this due job instead
+                    # of starting it. It remains due and is re-checked each poll.
+                    now = time.time()
                     conn.execute(
-                        "UPDATE jobs SET next_run_at=? WHERE id=? AND status='pending'",
-                        (time.time() + STAGGER_SECONDS, row["id"]),
+                        "UPDATE jobs SET deferred_since=COALESCE(deferred_since, ?), "
+                        "deferred_reason='all_workers_busy', deferred_workers=?, "
+                        "deferred_busy=? WHERE id=? AND status='pending'",
+                        (now, effective_workers, busy, row["id"]),
                     )
                     conn.commit()
+                    if row["deferred_since"] is None:
+                        log_event("job_deferred", job=row["name"],
+                                  reason="all_workers_busy", workers=effective_workers,
+                                  busy=busy, retry_s=poll)
                     continue
+                was_deferred = row["deferred_since"] is not None
                 cur = conn.execute(
-                    "UPDATE jobs SET status='running' WHERE id=? AND status='pending'",
+                    "UPDATE jobs SET status='running', deferred_since=NULL, "
+                    "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL "
+                    "WHERE id=? AND status='pending'",
                     (row["id"],),
                 )
                 conn.commit()
                 if cur.rowcount:
                     runner.submit(row["id"])
+                    if was_deferred:
+                        log_event("job_deferred_dispatched", job=row["name"],
+                                  waited_s=round(max(0, time.time() - row["deferred_since"]), 1),
+                                  queue_remaining=max(0, len(due) - 1))
+                        dispatched_deferred = True
             conn.close()
         except Exception as e:
             print(f"loop error: {e}", file=sys.stderr)
@@ -1560,7 +1713,11 @@ def cmd_toggle(args, enabled):
     conn = db()
     j = get_job(conn, args.job)
     if j:
-        conn.execute("UPDATE jobs SET enabled=?, status='pending' WHERE id=?", (enabled, j["id"]))
+        conn.execute(
+            "UPDATE jobs SET enabled=?, status='pending', deferred_since=NULL, "
+            "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL WHERE id=?",
+            (enabled, j["id"]),
+        )
         conn.commit()
         log_event("job_toggled", job=j["name"], enabled=enabled)
         print(f"{'enabled' if enabled else 'disabled'} '{j['name']}'")
@@ -1699,6 +1856,23 @@ def cmd_clear(args):
 
 def cmd_daemon(args):
     daemon_loop(args.poll, args.workers)
+
+
+def cmd_set_workers(args):
+    """Persist the runtime daemon worker limit (applies on next poll)."""
+    n = args.workers
+    if not MIN_WORKERS <= n <= MAX_WORKERS:
+        sys.exit(f"error: workers must be between {MIN_WORKERS} and {MAX_WORKERS}")
+    conn = db()
+    try:
+        old = get_daemon_workers_setting(conn)
+        set_setting(conn, DAEMON_WORKERS_KEY, n)
+        conn.commit()
+        log_event("daemon_workers_setting", workers=n, previous=old)
+        print(f"worker limit set to {n} (previous runtime setting: {old if old is not None else 'none'}; "
+              "daemon applies it on its next poll)")
+    finally:
+        conn.close()
 
 
 def cmd_heal(args):
@@ -1841,6 +2015,7 @@ def live_agent_snapshot(now=None):
     now = now or time.time()
     conn = db()
     try:
+        runtime_workers = get_daemon_workers_setting(conn)
         jobs = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM jobs")}
         running_runs = [
             dict(r) for r in conn.execute(
@@ -1862,13 +2037,21 @@ def live_agent_snapshot(now=None):
         flat = " ".join(argv)
         if "scheduler.py" in flat and "daemon" in argv:
             workers = None
+            poll_s = None
             if "--workers" in argv:
                 try:
                     workers = int(argv[argv.index("--workers") + 1])
                 except (ValueError, IndexError):
                     pass
-            daemon = {"pid": pid, "workers": workers, "argv": argv,
-                      **_proc_meta(pid)}
+            if "--poll" in argv:
+                try:
+                    poll_s = int(argv[argv.index("--poll") + 1])
+                except (ValueError, IndexError):
+                    pass
+            effective = runtime_workers if runtime_workers is not None else workers
+            daemon = {"pid": pid, "workers": effective, "cli_workers": workers,
+                      "poll_s": poll_s, "runtime_override": runtime_workers,
+                      "argv": argv, **_proc_meta(pid)}
         title = _agent_title(pid, argv)
         if title == "mail-scheduler-agent":
             mail_procs.append((pid, argv))
@@ -2182,6 +2365,10 @@ def main():
     d.add_argument("--workers", type=int, default=2)
     d.set_defaults(fn=cmd_daemon)
 
+    sw = sub.add_parser("set-workers", help="set the daemon worker limit at runtime (no restart)")
+    sw.add_argument("workers", type=int)
+    sw.set_defaults(fn=cmd_set_workers)
+
     h = sub.add_parser("heal", help="repair stranded run/job records now")
     h.set_defaults(fn=cmd_heal)
 
@@ -2205,8 +2392,12 @@ def main():
             sys.exit(f"no such job: {args.job}")
         if jj["status"] == "running":
             sys.exit("job already running")
-        conn.execute("UPDATE jobs SET status='pending', next_run_at=? WHERE id=? AND status!='running'",
-                     (time.time(), jj["id"]))
+        conn.execute(
+            "UPDATE jobs SET status='pending', next_run_at=?, deferred_since=NULL, "
+            "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL "
+            "WHERE id=? AND status!='running'",
+            (time.time(), jj["id"]),
+        )
         conn.commit(); conn.close()
         log_event("job_triggered", job=jj["name"])
         print(f"triggered '{jj['name']}'; daemon picks it up within poll interval")
