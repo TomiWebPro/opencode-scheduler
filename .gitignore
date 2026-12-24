@@ -1,8 +1,12 @@
 scheduler.db
-scheduler.db-shm
-scheduler.db-wal
+scheduler.db-*
+scheduler.db.*
 mail_inbox.db
 email_config.json
+*.bak
+*.bak-*
+*-backup*.json
+prompts-*/
 *.log
 logs/
 __pycache__/

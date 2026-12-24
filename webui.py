@@ -3,11 +3,14 @@
 
 Run:  python3 ~/opencode-scheduler/webui.py [port]     (default 8788)
 """
+import gzip
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,11 +22,190 @@ SCHED = os.path.join(BASE, "scheduler.py")
 ACTIVITY_LOG = os.path.join(BASE, "logs", "activity.jsonl")
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8788
 
+LITE_JOB_COLS = (
+    "id,name,dir,schedule,agent,model,auto_approve,timeout_s,enabled,"
+    "archived,status,last_run_at,next_run_at,backend,"
+    "deferred_since,deferred_reason,deferred_workers,deferred_busy"
+)
+
+# ---------------- Fast read-only caches (zero DB writes) ----------------
+
+_LR_LOCK = threading.Lock()
+_LR_STATE = {
+    "initialized": False,
+    "max_id": 0,
+    "last_result": {},      # job_id -> {id, status, exit_code, duration_s, finished_at}
+    "running_ids": set(),   # run ids currently status='running'
+}
+
+_AGENTS_LOCK = threading.Lock()
+_AGENTS_STATE = {
+    "data": None,
+    "at": 0.0,
+    "last_req": 0.0,
+    "thread_started": False,
+}
+
 
 def db():
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _update_last_results(conn):
+    """Incrementally maintain last non-running run per job_id.
+
+    Avoids the 417x N+1 full-table scan across an 867 MB runs table.
+    Exact: tracks all currently-running run IDs and re-checks them until
+    they finish, plus scans only newly appended rows (id > max_id).
+    """
+    with _LR_LOCK:
+        if not _LR_STATE["initialized"]:
+            rows = conn.execute(
+                "SELECT id, job_id, status, exit_code, duration_s, finished_at "
+                "FROM runs ORDER BY id DESC"
+            ).fetchall()
+            lr = {}
+            running = set()
+            max_id = 0
+            for r in rows:
+                rid = r[0]
+                if rid > max_id:
+                    max_id = rid
+                if r[2] == "running":
+                    running.add(rid)
+                elif r[1] not in lr:
+                    lr[r[1]] = {
+                        "id": rid,
+                        "status": r[2],
+                        "exit_code": r[3],
+                        "duration_s": r[4],
+                        "finished_at": r[5],
+                    }
+            _LR_STATE["max_id"] = max_id
+            _LR_STATE["last_result"] = lr
+            _LR_STATE["running_ids"] = running
+            _LR_STATE["initialized"] = True
+            return dict(lr)
+
+        prev_max = _LR_STATE["max_id"]
+        lr = _LR_STATE["last_result"]
+        running = _LR_STATE["running_ids"]
+
+        # 1) Check any newly created runs (PK index scan, < 1 ms).
+        new_rows = conn.execute(
+            "SELECT id, job_id, status, exit_code, duration_s, finished_at "
+            "FROM runs WHERE id > ? ORDER BY id ASC",
+            (prev_max,),
+        ).fetchall()
+        for r in new_rows:
+            rid, jid, status = r[0], r[1], r[2]
+            if rid > _LR_STATE["max_id"]:
+                _LR_STATE["max_id"] = rid
+            if status == "running":
+                running.add(rid)
+            else:
+                running.discard(rid)
+                prev = lr.get(jid)
+                if prev is None or rid >= prev["id"]:
+                    lr[jid] = {
+                        "id": rid,
+                        "status": status,
+                        "exit_code": r[3],
+                        "duration_s": r[4],
+                        "finished_at": r[5],
+                    }
+
+        # 2) Re-check previously running runs to detect completion.
+        if running:
+            ids = list(running)
+            ph = ",".join("?" for _ in ids)
+            rrows = conn.execute(
+                f"SELECT id, job_id, status, exit_code, duration_s, finished_at "
+                f"FROM runs WHERE id IN ({ph})",
+                ids,
+            ).fetchall()
+            seen_ids = set()
+            for r in rrows:
+                rid, jid, status = r[0], r[1], r[2]
+                seen_ids.add(rid)
+                if status != "running":
+                    running.discard(rid)
+                    prev = lr.get(jid)
+                    if prev is None or rid >= prev["id"]:
+                        lr[jid] = {
+                            "id": rid,
+                            "status": status,
+                            "exit_code": r[3],
+                            "duration_s": r[4],
+                            "finished_at": r[5],
+                        }
+            # Drop deleted run IDs if any were purged.
+            running.intersection_update(seen_ids)
+
+        return dict(lr)
+
+
+def _compute_agents_snapshot():
+    """Call scheduler.live_agent_snapshot() in-process to avoid Python spawn overhead."""
+    try:
+        if BASE not in sys.path:
+            sys.path.insert(0, BASE)
+        import scheduler  # noqa: PLC0415
+        snap = scheduler.live_agent_snapshot()
+        return {
+            "now": snap["now"],
+            "counts": snap["counts"],
+            "daemon": ({k: v for k, v in (snap["daemon"] or {}).items() if k != "argv"}
+                       if snap["daemon"] else None),
+            "agents": snap["agents"],
+            "orphans": snap["orphans"],
+        }
+    except Exception:
+        r = subprocess.run([sys.executable, SCHED, "agents", "--json"],
+                           capture_output=True, text=True, timeout=30)
+        try:
+            return json.loads(r.stdout or "{}")
+        except json.JSONDecodeError:
+            return {"error": (r.stdout or "") + (r.stderr or ""), "counts": {"total": 0},
+                    "agents": [], "daemon": None}
+
+
+def _agents_refresher():
+    """Background loop that keeps the agent snapshot fresh while the UI is active."""
+    while True:
+        now = time.time()
+        with _AGENTS_LOCK:
+            active = (now - _AGENTS_STATE["last_req"]) < 30.0
+        if active:
+            snap = _compute_agents_snapshot()
+            with _AGENTS_LOCK:
+                _AGENTS_STATE["data"] = snap
+                _AGENTS_STATE["at"] = time.time()
+            time.sleep(2.0)
+        else:
+            time.sleep(1.0)
+
+
+def _ensure_background_workers():
+    with _AGENTS_LOCK:
+        if not _AGENTS_STATE["thread_started"]:
+            _AGENTS_STATE["thread_started"] = True
+            t = threading.Thread(target=_agents_refresher, name="agents-cache", daemon=True)
+            t.start()
+
+    def _warm_lr():
+        try:
+            conn = db()
+            try:
+                _update_last_results(conn)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm_lr, name="lr-warm", daemon=True).start()
 
 
 def sched(*args):
@@ -34,10 +216,30 @@ def sched(*args):
 
 # ----------------------------- API -----------------------------
 
-def api_jobs():
+def api_jobs(show_all=False, lite=False):
     conn = db()
-    jobs = [dict(r) for r in conn.execute(
-        "SELECT * FROM jobs ORDER BY enabled DESC, next_run_at")]
+    try:
+        cols = LITE_JOB_COLS if lite else "*"
+        # Fallback cleanly if optional deferred_* columns don't exist in an older DB.
+        try:
+            q = f"SELECT {cols} FROM jobs"
+            if not show_all:
+                q += " WHERE archived=0 AND status!='done'"
+            q += " ORDER BY enabled DESC, next_run_at"
+            jobs = [dict(r) for r in conn.execute(q)]
+        except sqlite3.OperationalError:
+            q = "SELECT * FROM jobs"
+            if not show_all:
+                q += " WHERE archived=0 AND status!='done'"
+            q += " ORDER BY enabled DESC, next_run_at"
+            jobs = [dict(r) for r in conn.execute(q)]
+            if lite:
+                for j in jobs:
+                    j.pop("prompt", None)
+                    j.pop("check_prompt", None)
+        last_results = _update_last_results(conn)
+    finally:
+        conn.close()
     now = time.time()
     for j in jobs:
         j["running"] = j["status"] == "running"
@@ -47,49 +249,185 @@ def api_jobs():
         else:
             j["next_in"] = None
         j["last_ago"] = fmt_delta(now - j["last_run_at"]) if j["last_run_at"] else None
-    # last run summary per job
-    for j in jobs:
-        row = conn.execute(
-            "SELECT status, exit_code, duration_s, finished_at FROM runs "
-            "WHERE job_id=? AND status!='running' ORDER BY id DESC LIMIT 1",
-            (j["id"],)).fetchone()
-        j["last_result"] = dict(row) if row else None
-    conn.close()
+        lr = last_results.get(j["id"])
+        j["last_result"] = (
+            {
+                "status": lr["status"],
+                "exit_code": lr["exit_code"],
+                "duration_s": lr["duration_s"],
+                "finished_at": lr["finished_at"],
+            }
+            if lr
+            else None
+        )
     return {"jobs": jobs, "now": now}
+
+
+def api_job(job_id):
+    conn = db()
+    try:
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not row:
+            return {"error": "not found"}
+        j = dict(row)
+        j["running"] = j["status"] == "running"
+        last_results = _update_last_results(conn)
+        lr = last_results.get(j["id"])
+        j["last_result"] = (
+            {
+                "status": lr["status"],
+                "exit_code": lr["exit_code"],
+                "duration_s": lr["duration_s"],
+                "finished_at": lr["finished_at"],
+            }
+            if lr
+            else None
+        )
+    finally:
+        conn.close()
+    now = time.time()
+    if j["enabled"] and j["next_run_at"]:
+        d = j["next_run_at"] - now
+        j["next_in"] = "due now" if d <= 0 else f"in {fmt_delta(d)}"
+    else:
+        j["next_in"] = None
+    j["last_ago"] = fmt_delta(now - j["last_run_at"]) if j["last_run_at"] else None
+    return j
 
 
 def api_runs(job_id=None, limit=100):
     conn = db()
-    q = ("SELECT r.*, j.name AS job_name FROM runs r JOIN jobs j ON j.id=r.job_id ")
-    args = []
-    if job_id:
-        if isinstance(job_id, (list, tuple)):
-            job_id = job_id[0]
-        q += "WHERE r.job_id=? "; args.append(job_id)
-    q += "ORDER BY r.id DESC LIMIT ?"; args.append(limit)
-    runs = []
-    for r in conn.execute(q, args):
-        d = dict(r)
-        d["output_text"] = (d.get("output_text") or "")[:4000]
-        runs.append(d)
-    conn.close()
+    try:
+        q = (
+            "SELECT r.id, r.job_id, r.started_at, r.finished_at, r.duration_s, "
+            "r.exit_code, r.status, r.check_passed, r.report_score, "
+            "j.name AS job_name FROM runs r JOIN jobs j ON j.id=r.job_id "
+        )
+        args = []
+        if job_id:
+            if isinstance(job_id, (list, tuple)):
+                job_id = job_id[0]
+            q += "WHERE r.job_id=? "
+            args.append(job_id)
+        q += "ORDER BY r.id DESC LIMIT ?"
+        args.append(limit)
+        runs = [dict(r) for r in conn.execute(q, args)]
+    finally:
+        conn.close()
     return {"runs": runs}
+
+
+def api_agents():
+    """Live deployed agents: served from an in-process background cache."""
+    now = time.time()
+    with _AGENTS_LOCK:
+        _AGENTS_STATE["last_req"] = now
+        cached = _AGENTS_STATE["data"]
+        age = now - _AGENTS_STATE["at"]
+    if cached is not None and age < 10.0:
+        return cached
+    snap = _compute_agents_snapshot()
+    with _AGENTS_LOCK:
+        _AGENTS_STATE["data"] = snap
+        _AGENTS_STATE["at"] = time.time()
+    return snap
+
+
+def _final_agent_message(log_path):
+    """Extract the last assistant message from an opencode/codex JSON log.
+
+    Older runs stored the whole working transcript (intermediate commentary +
+    tool results) in output_text; the UI should show only the final reply.
+    """
+    if not log_path:
+        return None
+    try:
+        with open(log_path, errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    assistant = []  # [(message_id, [text, ...])]
+    tool_outputs = []
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        # codex --json events
+        if ev.get("type") == "item.completed":
+            item = ev.get("item") or {}
+            if item.get("type") == "agent_message" and item.get("text"):
+                assistant.append((str(item.get("id") or len(assistant)), [item["text"].strip()]))
+            continue
+        props = ev.get("properties") or {}
+        part = props.get("part") or ev.get("part") or {}
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and str(part.get("text") or "").strip():
+            text = part["text"].strip()
+            key = str(part.get("messageID") or part.get("id") or len(assistant))
+            if assistant and assistant[-1][0] == key:
+                assistant[-1][1].append(text)
+            else:
+                assistant.append((key, [text]))
+        elif part.get("type") == "tool":
+            out = (part.get("state") or {}).get("output") or part.get("output")
+            if isinstance(out, str) and out.strip():
+                tool_outputs.append(out.strip())
+    if assistant:
+        return "\n\n".join(assistant[-1][1]).strip()
+    if tool_outputs:
+        return tool_outputs[-1].strip()
+    return None
 
 
 def api_report(run_id):
     conn = db()
-    r = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-    conn.close()
+    try:
+        r = conn.execute(
+            "SELECT r.*, j.name AS job_name, j.backend AS job_backend, j.model AS job_model "
+            "FROM runs r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.id=?",
+            (run_id,),
+        ).fetchone()
+    finally:
+        conn.close()
     if not r:
         return {"error": "not found"}
-    return dict(r)
+    d = dict(r)
+    final = _final_agent_message(d.get("log_path"))
+    if final:
+        d["output_text"] = final
+    return d
+
+
+def _tail_lines(path, limit=200):
+    """Read the last `limit` lines by seeking from EOF (avoids reading 28 MB)."""
+    chunk = 131072  # 128 KB
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        pos = f.tell()
+        if pos == 0:
+            return []
+        buf = b""
+        while pos > 0 and buf.count(b"\n") <= limit:
+            read_size = min(chunk, pos)
+            pos -= read_size
+            f.seek(pos)
+            buf = f.read(read_size) + buf
+            chunk = min(chunk * 2, 1048576)
+        lines = buf.splitlines()
+        if pos > 0 and lines:
+            lines = lines[1:]  # drop partial first line
+        return [l.decode("utf-8", "replace") for l in lines[-limit:]]
 
 
 def api_journal(limit=200):
     entries = []
     try:
-        with open(ACTIVITY_LOG) as f:
-            lines = f.readlines()[-limit:]
+        lines = _tail_lines(ACTIVITY_LOG, limit)
         for line in reversed(lines):
             try:
                 entries.append(json.loads(line))
@@ -102,6 +440,9 @@ def api_journal(limit=200):
 
 def api_add(body):
     args = ["add", "--name", body["name"], "--prompt", body["prompt"]]
+    for field in ("backend", "dir", "model"):
+        if body.get(field):
+            args.append(f"--{field}={body[field]}")
     kind = body.get("kind", "interval")
     if kind == "cron":
         args += ["--schedule", body["schedule"]]
@@ -138,22 +479,68 @@ def ts(iso_or_real):
 
 
 ROUTES_GET = {
-    "jobs": lambda q: api_jobs(),
+    "jobs": lambda q: api_jobs(
+        show_all=q.get("all", [""])[0] == "1",
+        lite=q.get("lite", [""])[0] == "1",
+    ),
+    "job": lambda q: api_job(int(q["id"][0])),
     "runs": lambda q: api_runs(q.get("job_id")),
     "report": lambda q: api_report(int(q["id"][0])),
     "journal": lambda q: api_journal(),
+    "agents": lambda q: api_agents(),
 }
 ACTIONS = {"enable", "disable", "remove", "run-now"}
 
 
+def _etag_view(name, obj, q):
+    """Strip volatile wall-clock fields so unchanged polls return 304 Not Modified."""
+    if not isinstance(obj, dict):
+        return obj
+    if name == "jobs" and q.get("lite", [""])[0] == "1":
+        return [
+            {k: v for k, v in j.items() if k not in ("next_in", "last_ago")}
+            for j in obj.get("jobs", [])
+        ]
+    if name == "agents":
+        return {
+            "c": obj.get("counts"),
+            "d": (obj.get("daemon") or {}).get("pid"),
+            "a": [
+                (a.get("job"), a.get("run_id"), a.get("phase"), a.get("pid"), a.get("pcpu"), a.get("mem_kb"))
+                for a in obj.get("agents", [])
+            ],
+        }
+    return obj
+
+
 class Handler(BaseHTTPRequestHandler):
-    def _json(self, obj, code=200):
-        data = json.dumps(obj, default=ts).encode()
+    def _json(self, obj, code=200, etag_obj=None):
+        data = json.dumps(obj, default=ts, separators=(",", ":")).encode()
+        etag = None
+        if code == 200 and self.command == "GET":
+            src = data if etag_obj is None else json.dumps(etag_obj, default=ts, separators=(",", ":")).encode()
+            etag = f'"{hashlib.blake2b(src, digest_size=10).hexdigest()}"'
+            inm = self.headers.get("If-None-Match")
+            if inm and inm.strip() == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        accept = self.headers.get("Accept-Encoding", "")
+        use_gzip = "gzip" in accept and len(data) > 512
+        body = gzip.compress(data, compresslevel=5) if use_gzip else data
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
+        if etag:
+            self.send_header("ETag", etag)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def do_GET(self):
         p = urlparse(self.path)
@@ -163,7 +550,10 @@ class Handler(BaseHTTPRequestHandler):
             if not fn:
                 return self._json({"error": "unknown"}, 404)
             try:
-                return self._json(fn(parse_qs(p.query)))
+                q = parse_qs(p.query)
+                obj = fn(q)
+                ev = _etag_view(name, obj, q) if name in ("jobs", "agents", "runs", "journal", "job") else None
+                return self._json(obj, etag_obj=ev)
             except Exception as e:
                 return self._json({"error": str(e)}, 500)
         body = PAGE.encode()
@@ -288,6 +678,7 @@ pre{background:#0d1119;border:1px solid var(--line);border-radius:10px;padding:1
 <main>
 <div class="nav">
 <button class="on" data-v="jobs" onclick="setView(this,'jobs')">Tasks</button>
+<button data-v="agents" onclick="setView(this,'agents')">Live Agents <span id="agentCount" class="pill run" style="margin-left:4px">0</span></button>
 <button data-v="runs" onclick="setView(this,'runs')">Run History</button>
 <button data-v="journal" onclick="setView(this,'journal')">Activity</button>
 </div>
@@ -297,6 +688,13 @@ pre{background:#0d1119;border:1px solid var(--line);border-radius:10px;padding:1
 <div class="card"><table><thead><tr>
 <th>Task</th><th>Schedule</th><th>Status</th><th>Last Run</th><th>Next Run</th><th>Last Result</th><th></th>
 </tr></thead><tbody id="jobsBody"></tbody></table></div>
+</section>
+
+<section id="v-agents" class="view">
+<div class="stats" id="agentStats"></div>
+<div class="card"><table><thead><tr>
+<th>Task</th><th>Run</th><th>Phase</th><th>Elapsed</th><th>Time left</th><th>PID</th><th>CPU</th><th>Mem</th><th>Log</th>
+</tr></thead><tbody id="agentsBody"></tbody></table></div>
 </section>
 
 <section id="v-runs" class="view">
@@ -325,7 +723,7 @@ function act(name,a){return api('jobs/'+encodeURIComponent(name)+'/'+a,{method:'
 function setView(btn,v){
  document.querySelectorAll('.nav button').forEach(b=>b.classList.toggle('on',b===btn));
  document.querySelectorAll('.view').forEach(x=>x.classList.toggle('on',x.id==='v-'+v));
- if(v==='runs')loadRuns();if(v==='journal')loadJournal();
+ if(v==='runs')loadRuns();if(v==='journal')loadJournal();if(v==='agents')loadAgents();
 }
 
 function pill(status){
@@ -348,7 +746,7 @@ function render(){
     +(lr.duration_s!=null?` <span class="dim mono">${Math.round(lr.duration_s)}s</span>`:''):'<span class="dim">—</span>';
   return `<tr>
    <td><div class="name" onclick="showJob(${j.id})">${esc(j.name)}</div>
-       <div class="dim mono" style="font-size:11px">#${j.id}${j.auto_approve?' · auto':''}</div></td>
+       <div class="dim mono" style="font-size:11px">#${j.id} · ${j.backend==='codex'?'Codex':j.backend==='agy'?'agy':'OpenCode'}</div></td>
    <td class="mono">${esc(j.schedule)}</td>
     <td>${j.running?pill('running'):j.status==='done'?pill('done'):j.enabled?pill('pending'):pill('disabled')}</td>
    <td>${j.last_ago?`<span class="mono">${esc(j.last_ago)} ago</span>`:'<span class="dim">never</span>'}</td>
@@ -363,7 +761,45 @@ function render(){
  }).join('')||'<tr><td colspan="7" class="dim" style="text-align:center;padding:40px">No tasks yet</td></tr>';
 }
 
-async function refresh(){const d=await api('jobs');jobs=d.jobs;render();}
+async function refresh(){
+ const d=await api('jobs');jobs=d.jobs;render();
+ // keep the live-agent badge fresh even on the Tasks tab
+ try{const a=await api('agents');
+  const n=a.counts?a.counts.total:0;
+  $('#agentCount').textContent=n;
+  if(document.querySelector('#v-agents.on'))renderAgents(a);
+ }catch(e){}
+}
+async function loadAgents(){renderAgents(await api('agents'))}
+function fmtDur(s){s=Math.max(0,Math.round(s||0));
+ if(s<90)return s+'s';if(s<5400)return Math.floor(s/60)+'m'+String(s%60).padStart(2,'0');
+ const h=Math.floor(s/3600);if(h<48)return h+'h'+String(Math.floor(s%3600/60)).padStart(2,'0');
+ return Math.floor(s/86400)+'d'+String(h%24).padStart(2,'0')+'h'}
+function renderAgents(a){
+ const n=a.counts?a.counts.total:0;
+ $('#agentCount').textContent=n;
+ const c=a.counts||{};
+ $('#agentStats').innerHTML=[
+  ['Deployed now',n],['Main tasks',c.main||0],['Verifiers',c.check||0],
+  ['Reporters',c.report||0],
+  ['Daemon',a.daemon?('pid '+a.daemon.pid):'DOWN']
+ ].map(([l,v])=>`<div class="stat"><div class="n">${v}</div><div class="l">${l}</div></div>`).join('');
+ $('#agentsBody').innerHTML=(a.agents||[]).map(g=>{
+  const mem=g.mem_kb?Math.round(g.mem_kb/1024)+'M':'—';
+  const log=g.log_path?esc(g.log_path.split('/').pop()):'—';
+  return `<tr>
+   <td><div class="name" onclick="showJob(${jobs.find(j=>j.name===g.job)?.id||''})">${esc(g.job)}</div>
+       <div class="dim mono" style="font-size:11px">${g.agent?esc('agent='+g.agent)+' ':''}${g.model?esc(String(g.model).split('/').pop()):''}</div></td>
+   <td class="mono">#${g.run_id}</td>
+   <td>${g.phase==='main'?pill('running'):`<span class="pill warnp">${esc(g.phase)}</span>`}</td>
+   <td class="mono">${fmtDur(g.elapsed_s)}</td>
+   <td class="mono dim">${fmtDur(g.remaining_s)}</td>
+   <td class="mono">${g.pid||'<span class="dim">no-proc!</span>'}</td>
+   <td class="mono">${g.pcpu?g.pcpu+'%':'—'}</td>
+   <td class="mono">${mem}</td>
+   <td class="mono dim" style="font-size:11px">${log}</td></tr>`;
+ }).join('')||'<tr><td colspan="9" class="dim" style="text-align:center;padding:40px">No agents deployed — nothing is running</td></tr>';
+}
 function delJob(n){if(!confirm('Delete task "'+n+'"?'))return;act(n,'remove').then(r=>{toast(r.out||'Deleted');refresh()})}
 
 function openModal(html){$('#modal').innerHTML=html;$('#mbg').classList.add('open')}
@@ -372,6 +808,12 @@ function closeModal(){$('#mbg').classList.remove('open')}
 function openAdd(){
  openModal(`<h2>New Task <span class="x" onclick="closeModal()">×</span></h2>
  <label>Name</label><input id="f-name" placeholder="my-task">
+ <div class="grid2">
+  <div><label for="f-backend">Backend</label>
+   <select id="f-backend" onchange="updateBackend()"><option value="opencode">OpenCode</option><option value="codex">Codex</option><option value="agy">Antigravity (agy)</option></select></div>
+  <div><label for="f-model">Model (optional)</label><input id="f-model" placeholder="Backend default"></div>
+ </div>
+ <label for="f-dir">Working directory (optional)</label><input id="f-dir" placeholder=".">
  <label>Prompt <span class="dim">(self-contained — the agent has no prior context)</span></label>
  <textarea id="f-prompt" rows="5"></textarea>
  <div class="tabs" style="margin-top:14px">
@@ -388,9 +830,9 @@ function openAdd(){
     <input id="f-every" placeholder="30m / 2h / 1d" value="30m"></div>
  </div>
  <div class="grid2">
-  <div><label>Timeout (seconds)</label><input id="f-timeout" type="number" value="600"></div>
+  <div><label>Timeout (seconds)</label><input id="f-timeout" type="number" value="10800"></div>
   <div><label>&nbsp;</label><label style="display:flex;gap:8px;align-items:center;color:var(--txt)">
-   <input type="checkbox" id="f-auto" checked style="width:auto"> Auto-approve tools (--auto)</label></div>
+   <input type="checkbox" id="f-auto" checked style="width:auto"> <span id="f-auto-label">Auto-approve OpenCode tools</span></label></div>
  </div>
  <label>Verifier prompt <span class="dim">(optional)</span></label>
  <input id="f-check" placeholder="Verify that ...">
@@ -400,11 +842,19 @@ function openAdd(){
  const at=$('#f-at');const d=new Date(Date.now()+3600000);at.value=d.toISOString().slice(0,16);
 }
 function setKind(k){kind=k;for(const x of['cron','every','once']){$('#k-'+x)?.classList.toggle('on',x===k);$('#w-'+x)&&($('#w-'+x).style.display=x===k?'':'none')}}
+function updateBackend(){
+ const b=$('#f-backend').value;
+ const codex=b==='codex';
+ $('#f-auto').checked=!codex;
+ $('#f-auto-label').textContent=codex?'Allow workspace writes':b==='agy'?'Auto-approve agy tools (--dangerously-skip-permissions)':'Auto-approve OpenCode tools';
+ $('#f-model').placeholder=b==='agy'?'agy model id, e.g. gemini-helium-low (`agy models`)':'Backend default';
+}
 async function createJob(){
  const name=$('#f-name').value.trim(),prompt=$('#f-prompt').value.trim();
  if(!name||!prompt)return toast('Name and prompt are required');
- let b={name,prompt,kind,auto:$('#f-auto').checked,timeout:+$('#f-timeout').value||600,
-        check_prompt:$('#f-check').value};
+ let b={name,prompt,kind,auto:$('#f-auto').checked,timeout:+$('#f-timeout').value||10800,
+        check_prompt:$('#f-check').value,backend:$('#f-backend').value,
+        dir:$('#f-dir').value.trim(),model:$('#f-model').value.trim()};
  if(kind==='cron')b.schedule=$('#f-cron').value.trim();
  else if(kind==='every')b.every=$('#f-every').value.trim();
   else{
@@ -420,7 +870,7 @@ async function showJob(id){
  const j=jobs.find(x=>x.id===id);if(!j)return;
  const runs=(await api('runs?job_id='+id)).runs.slice(0,10);
  openModal(`<h2>${esc(j.name)} <span class="x" onclick="closeModal()">×</span></h2>
- <div class="mono dim" style="margin-bottom:14px">#${j.id} · ${esc(j.schedule)} · ${j.auto_approve?'auto':'manual'} · timeout ${j.timeout_s}s</div>
+ <div class="mono dim" style="margin-bottom:14px">#${j.id} · ${esc(j.schedule)} · ${j.backend==='codex'?'Codex':j.backend==='agy'?'agy':'OpenCode'} · ${j.backend==='codex'?(j.auto_approve?'workspace write':'read-only'):(j.auto_approve?'auto':'manual')} · timeout ${j.timeout_s}s</div>
  <label>Prompt</label><pre>${esc(j.prompt)}</pre>
  ${j.check_prompt?`<label>Verifier</label><pre>${esc(j.check_prompt)}</pre>`:''}
  <label>Last 10 runs</label><pre>${runs.map(r=>`${new Date(r.started_at*1000).toLocaleString()}  exit=${r.exit_code??'-'}  ${r.duration_s?Math.round(r.duration_s)+'s':''} ${r.check_passed===0?'CHECK FAILED':''}`).join('\n')||'no runs yet'}</pre>
@@ -471,5 +921,6 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 
 if __name__ == "__main__":
     host = os.environ.get("WEBUI_HOST", "0.0.0.0")
+    _ensure_background_workers()
     print(f"Scheduler console → http://{host}:{PORT}")
     ThreadingHTTPServer((host, PORT), Handler).serve_forever()
