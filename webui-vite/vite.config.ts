@@ -12,7 +12,7 @@ export default defineConfig({
     allowedHosts: ['automation.tail7a6374.ts.net'],
     proxy: {
       // Read-only graph sidecar (graph-api.py) must win over the generic /api proxy.
-      '^/api/(graph|timeline|models|configure|daemon(?:/workers)?|(?:projects(?:/(shutdown|enable|assign|create|archive))?|jobs/action)|loops/power)$': {
+      '^/api/(graph|timeline|models|configure|daemon(?:/workers)?|(?:projects(?:/(shutdown|enable|assign|create|archive))?|jobs/action)|loops/power)(?:\\?.*)?$': {
         target: 'http://127.0.0.1:8790',
         changeOrigin: true,
       },
@@ -26,7 +26,7 @@ export default defineConfig({
     port: 5174,
     allowedHosts: ['automation.tail7a6374.ts.net'],
     proxy: {
-      '^/api/(graph|timeline|models|configure|daemon(?:/workers)?|(?:projects(?:/(shutdown|enable|assign|create|archive))?|jobs/action)|loops/power)$': {
+      '^/api/(graph|timeline|models|configure|daemon(?:/workers)?|(?:projects(?:/(shutdown|enable|assign|create|archive))?|jobs/action)|loops/power)(?:\\?.*)?$': {
         target: 'http://127.0.0.1:8790',
         changeOrigin: true,
       },

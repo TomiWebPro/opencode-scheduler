@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """opencode task scheduler.
 
-Schedules prompts to be run headlessly via OpenCode or Codex, records results
-(session id, output, exit code) in SQLite, optionally runs a verifier task
-and always generates an agent quality report after each run. Everything is
-journalled to logs/activity.jsonl.
+Schedules prompts to be run headlessly via OpenCode, Codex or Antigravity
+(agy), records results (session id, output, exit code) in SQLite, optionally
+runs a verifier task and always generates an agent quality report after
+each run. Everything is journalled to logs/activity.jsonl.
 """
 
 import argparse
@@ -171,7 +171,7 @@ def get_daemon_workers_setting(conn):
     return n if MIN_WORKERS <= n <= MAX_WORKERS else None
 
 
-BACKENDS = ("opencode", "codex")
+BACKENDS = ("opencode", "codex", "agy")
 LINK_ON = ("SUCCESS", "FAILURE", "ALWAYS")
 # run finals that count as FAILURE for chain links (SUCCESS is exact match)
 LINK_FAILURE_FINALS = ("FAILURE", "TIMEOUT", "QUOTA", "ABORTED")
@@ -412,6 +412,31 @@ def build_cmd(message, job, title):
         if model:
             cmd += ["--model", model]
         return [*cmd, "--", message]
+    if job["backend"] == "agy":
+        # Antigravity CLI headless mode. The prompt MUST use the attached
+        # --print=<msg> form: a separate argument after --print would itself
+        # become the prompt and the real prompt would be silently ignored
+        # (verified against agy 1.6.1). --no-server runs an embedded language
+        # server per invocation, so the scheduler's process-group kill on
+        # timeout actually stops the turn (a shared server would keep the
+        # turn running unsupervised, like the old opencode client problem).
+        # --output-format json emits one JSON object per run:
+        # {conversation_id, status, response, error, ...} — parsed in
+        # run_agent. The working directory is the subprocess cwd (run_agent
+        # passes cwd=job dir); --add-dir names it explicitly too.
+        # Models are agy IDs (see `agy models`), e.g. gemini-helium-high;
+        # an unrecognized model exits 1 with status=ERROR.
+        cmd = ["agy", "--no-server", "--output-format", "json"]
+        if job["auto_approve"]:
+            # YOLO: auto-approve all tool permission requests.
+            cmd += ["--dangerously-skip-permissions"]
+        if job["model"]:
+            cmd += ["--model", job["model"]]
+        run_dir = job["dir"] if (job["dir"] and job["dir"] != ".") else None
+        if run_dir:
+            cmd += ["--add-dir", run_dir]
+        cmd += [f"--print={message}"]
+        return cmd
     # opencode run (v2.x) has NO --dir flag. The working directory is selected
     # with a LEADING POSITIONAL:  `opencode run [flags] [<dir>] <message>`
     #   - no dir   -> the single positional is the message
@@ -560,9 +585,16 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
     if timeout is None:
         timeout = 10800  # default 3h
     codex = cmd[0] == "codex"
+    agy = cmd[0] == "agy"
     env = None
     if codex:
         env = {**os.environ, "SCHEDULER_CODEX_TITLE": Path(log_path).stem}
+    elif agy:
+        # Same trick as Codex: agy has no --title flag, so carry the run
+        # title in the environment for `agents`/`heal` process detection
+        # (see _agent_title). The title is the log-file stem, e.g.
+        # "<job>-<ts>" / "<job>-<ts>-check" / "-report".
+        env = {**os.environ, "SCHEDULER_AGY_TITLE": Path(log_path).stem}
     mode = "a" if append else "w"
     with open(log_path, mode) as logf:
         logf.write(f"$ {' '.join(cmd)}\n\n")
@@ -570,7 +602,7 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logf, text=True, cwd=cwd,
                                       start_new_session=True, env=env,
-                                      stdin=subprocess.DEVNULL if codex else None)
+                                      stdin=subprocess.DEVNULL if (codex or agy) else None)
             # Drain stdout on a reader thread so the live session ID is known
             # BEFORE the run ends — it is needed to abort the server-side
             # session on timeout (below). `communicate()` only yields output
@@ -582,7 +614,7 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
                 try:
                     for line in iter(proc.stdout.readline, ""):
                         chunks.append(line)
-                        if not codex and "sid" not in live:
+                        if not codex and not agy and "sid" not in live:
                             m = SES_RE.search(line)
                             if m:
                                 live["sid"] = m.group(0)
@@ -677,6 +709,25 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
             elif event_type == "turn.failed" and exit_code == 0:
                 exit_code = 1
             continue
+        if agy:
+            # One JSON object per run: conversation_id/status/response/error.
+            # The process itself also exits non-zero on hard errors (e.g. an
+            # unrecognized --model), but mirror the codex turn.failed guard
+            # so a status=ERROR with exit 0 can never read as success.
+            if ev.get("conversation_id"):
+                session_id = ev["conversation_id"]
+            if isinstance(ev.get("response"), str) and ev["response"].strip():
+                assistant_msgs.append(
+                    (str(ev.get("conversation_id") or len(assistant_msgs)),
+                     [ev["response"].strip()]))
+            if ev.get("error"):
+                plain_parts.append(str(ev["error"]).strip())
+                if exit_code == 0:
+                    exit_code = 1
+            status = str(ev.get("status") or "").upper()
+            if status and status != "SUCCESS" and exit_code == 0:
+                exit_code = 1
+            continue
         props = ev.get("properties", {})
         sid = ev.get("sessionID") or props.get("sessionID")
         if not sid and isinstance(props.get("info"), dict):
@@ -705,7 +756,7 @@ def run_agent(cmd, log_path, timeout=None, cwd=None, append=False):
     else:
         text = "\n".join(plain_parts).strip() or stdout.strip()
 
-    if not codex and not session_id:
+    if not codex and not agy and not session_id:
         m = UUID_RE.search(stdout)
         if m:
             session_id = m.group(0)
@@ -811,10 +862,13 @@ def _execute_job_inner(conn, job_id):
     # near-done. Retrying once resumes in the SAME session (--session flag)
     # when we captured one, so the run continues instead of starting over.
     code, session_id, output = None, None, ""
-    attempt_limit = 1 if job["backend"] == "codex" else MAX_ATTEMPTS
+    # Codex/agy handle transport retries themselves (and _with_resume_session
+    # is opencode-only: a retry without it would replay the whole task as a
+    # fresh conversation), so a single attempt for those backends.
+    attempt_limit = 1 if job["backend"] in ("codex", "agy") else MAX_ATTEMPTS
     total_timeout = job["timeout_s"] or 10800
     deadline = started + total_timeout
-    # Codex handles transport retries itself. Avoid replaying an entire task.
+    # Codex/agy: single attempt (see attempt_limit above).
     for attempt in range(1, attempt_limit + 1):
         # If self_heal/another process finalized this run while we were
         # between attempts, stop: never overwrite an ABORTED run or re-fire
@@ -1722,21 +1776,151 @@ def cmd_configure(args):
         conn.close()
 
 
+def _related_group(conn, job_id, mode="loop"):
+    """Find jobs linked to `job_id`.
+
+    mode='loop': strongly-connected component (relay cycle containing job_id).
+    mode='chain': full undirected connected component containing job_id.
+    """
+    links = conn.execute("SELECT parent_id, child_id FROM job_links").fetchall()
+    children = {}
+    undir = {}
+    for lk in links:
+        p, c = lk["parent_id"], lk["child_id"]
+        children.setdefault(p, []).append(c)
+        children.setdefault(c, [])
+        undir.setdefault(p, set()).add(c)
+        undir.setdefault(c, set()).add(p)
+
+    def reachable(start, adj):
+        seen, stack = set(), [start]
+        while stack:
+            n = stack.pop()
+            if n not in seen:
+                seen.add(n)
+                stack.extend(adj.get(n, ()))
+        return seen
+
+    if mode == "chain":
+        ids = reachable(job_id, undir)
+    else:
+        if job_id not in children:
+            return []
+        fwd = reachable(job_id, children)
+        ids = {n for n in fwd if job_id in reachable(n, children)}
+        if len(ids) <= 1:
+            return []
+    ph = ",".join("?" for _ in ids)
+    return conn.execute(
+        f"SELECT * FROM jobs WHERE id IN ({ph}) ORDER BY name",
+        tuple(sorted(ids)),
+    ).fetchall()
+
+
+def _pause_job_row(conn, j):
+    """Pause one job safely so triggers cannot re-arm it.
+
+    - Sets enabled=0.
+    - Flips status='done' -> 'pending' (because trigger_dependents() re-arms
+      disabled+done @once children on ALWAYS/SUCCESS/FAILURE links!).
+    - Preserves status='running' so an in-flight execution finishes cleanly and
+      remains visible in Live Agents / pool counts.
+    """
+    new_status = "running" if j["status"] == "running" else "pending"
+    conn.execute(
+        "UPDATE jobs SET enabled=0, status=?, deferred_since=NULL, "
+        "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL WHERE id=?",
+        (new_status, j["id"]),
+    )
+    return new_status
+
+
 def cmd_toggle(args, enabled):
     conn = db()
-    j = get_job(conn, args.job)
-    if j:
-        conn.execute(
-            "UPDATE jobs SET enabled=?, status='pending', deferred_since=NULL, "
-            "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL WHERE id=?",
-            (enabled, j["id"]),
-        )
+    try:
+        j = get_job(conn, args.job)
+        if not j:
+            print("no such job")
+            return
+        if enabled:
+            new_status = "running" if j["status"] == "running" else "pending"
+            conn.execute(
+                "UPDATE jobs SET enabled=1, status=?, deferred_since=NULL, "
+                "deferred_reason=NULL, deferred_workers=NULL, deferred_busy=NULL WHERE id=?",
+                (new_status, j["id"]),
+            )
+            conn.commit()
+            log_event("job_toggled", job=j["name"], enabled=True)
+            print(f"enabled '{j['name']}'")
+            return
+        new_status = _pause_job_row(conn, j)
         conn.commit()
-        log_event("job_toggled", job=j["name"], enabled=enabled)
-        print(f"{'enabled' if enabled else 'disabled'} '{j['name']}'")
-    else:
-        print("no such job")
-    conn.close()
+        log_event("job_toggled", job=j["name"], enabled=False, status=new_status)
+        extra = " (running now — finishes current run, then stops)" if new_status == "running" else ""
+        print(f"disabled '{j['name']}'{extra}")
+        # Warn loudly if this job sits inside a relay loop with other active members.
+        loop_members = _related_group(conn, j["id"], mode="loop")
+        others_live = [m for m in loop_members if m["id"] != j["id"] and (m["enabled"] or m["status"] in ("running", "done"))]
+        if others_live:
+            names = ", ".join(f"{m['name']}({m['status']}{',on' if m['enabled'] else ',off'})" for m in others_live)
+            print(f"WARNING: '{j['name']}' is in a relay loop with active sibling(s): {names}")
+            print(f"         To pause the entire loop cleanly: python3 scheduler.py pause {j['name']} --loop")
+    finally:
+        conn.close()
+
+
+def cmd_pause(args):
+    """Pause a job safely; with --loop or --chain, pause all linked members atomically."""
+    conn = db()
+    try:
+        j = get_job(conn, args.job)
+        if not j:
+            sys.exit(f"no such job: {args.job}")
+        if args.loop and args.chain:
+            sys.exit("choose either --loop or --chain, not both")
+        if args.loop or args.chain:
+            mode = "loop" if args.loop else "chain"
+            members = _related_group(conn, j["id"], mode=mode)
+            if not members:
+                members = [j]
+            paused, running_now, already_off, skipped_archived = [], [], [], []
+            for m in members:
+                if m["archived"]:
+                    skipped_archived.append(m["name"])
+                    continue
+                if m["status"] == "running":
+                    running_now.append(m["name"])
+                if not m["enabled"] and m["status"] != "done":
+                    already_off.append(m["name"])
+                    continue
+                _pause_job_row(conn, m)
+                paused.append(m["name"])
+                log_event("job_toggled", job=m["name"], enabled=False,
+                          status=("running" if m["status"] == "running" else "pending"),
+                          via=f"pause-{mode}")
+            conn.commit()
+            print(f"paused {mode} for '{j['name']}': "
+                  f"paused={len(paused)} [{', '.join(paused) or '-'}]  "
+                  f"already_paused={len(already_off)} [{', '.join(already_off) or '-'}]")
+            if running_now:
+                print(f"running_now (will finish current run, then stop): {', '.join(running_now)}")
+            if skipped_archived:
+                print(f"skipped_archived: {', '.join(skipped_archived)}")
+            return
+        # Single-job safe pause (with relay-loop warning).
+        new_status = _pause_job_row(conn, j)
+        conn.commit()
+        log_event("job_toggled", job=j["name"], enabled=False, status=new_status, via="pause")
+        extra = " (running now — finishes current run, then stops)" if new_status == "running" else ""
+        print(f"paused '{j['name']}'{extra}")
+        loop_members = _related_group(conn, j["id"], mode="loop")
+        others_live = [m for m in loop_members if m["id"] != j["id"] and (m["enabled"] or m["status"] in ("running", "done"))]
+        if others_live:
+            names = ", ".join(f"{m['name']}({m['status']}{',on' if m['enabled'] else ',off'})" for m in others_live)
+            print(f"WARNING: '{j['name']}' is in a relay loop with active sibling(s): {names}")
+            print(f"         To pause the entire loop cleanly: python3 scheduler.py pause {j['name']} --loop")
+    finally:
+        conn.close()
 
 
 def cmd_status(args):
@@ -2008,12 +2192,18 @@ def _agent_title(pid, argv):
     exe = os.path.basename(argv[0])
     if "opencode" in exe and argv[1:2] == ["run"]:
         return _title_of(argv)
+    # codex/agy have no --title flag; run_agent carries the run title in an
+    # env marker instead (SCHEDULER_CODEX_TITLE / SCHEDULER_AGY_TITLE).
+    marker = None
     if exe == "codex" and "exec" in argv:
+        marker = b"SCHEDULER_CODEX_TITLE="
+    elif exe == "agy":
+        marker = b"SCHEDULER_AGY_TITLE="
+    if marker:
         try:
             env = Path(f"/proc/{pid}/environ").read_bytes()
         except OSError:
             return None
-        marker = b"SCHEDULER_CODEX_TITLE="
         for entry in env.split(b"\0"):
             if entry.startswith(marker):
                 return entry[len(marker):].decode("utf-8", "replace")
@@ -2279,7 +2469,7 @@ def main():
     a.add_argument("--backend", choices=BACKENDS, default="opencode")
     a.add_argument("--agent")
     a.add_argument("--model")
-    a.add_argument("--auto", action="store_true", help="auto-approve OpenCode tools or allow Codex workspace writes")
+    a.add_argument("--auto", action="store_true", help="auto-approve OpenCode tools, allow Codex workspace writes, or pass --dangerously-skip-permissions to agy")
     a.add_argument("--check-prompt", help="verifier instructions (runs as a second agent task)")
     a.add_argument("--no-report", action="store_true", help="skip the post-run agent quality report")
     a.add_argument("--timeout", type=int, default=10800, help="max seconds per agent run (default 10800 = 3h)")
@@ -2305,6 +2495,11 @@ def main():
     cf.set_defaults(fn=cmd_configure)
     en = sub.add_parser("enable"); en.add_argument("job"); en.set_defaults(fn=lambda x: cmd_toggle(x, True))
     di = sub.add_parser("disable"); di.add_argument("job"); di.set_defaults(fn=lambda x: cmd_toggle(x, False))
+    pa = sub.add_parser("pause", help="safely pause a job (use --loop for relay loops, --chain for chains)")
+    pa.add_argument("job")
+    pa.add_argument("--loop", action="store_true", help="pause every member of the job's relay loop (cycle)")
+    pa.add_argument("--chain", action="store_true", help="pause every member of the job's connected chain")
+    pa.set_defaults(fn=cmd_pause)
     hd = sub.add_parser("hide", help="hide a job from default views (agents see less noise)")
     hd.add_argument("job"); hd.set_defaults(fn=lambda x: cmd_hide(x, True))
     uh = sub.add_parser("unhide", help="unhide a hidden job")

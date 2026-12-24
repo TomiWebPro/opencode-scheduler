@@ -120,7 +120,13 @@ export default function ProjectsView({
     try {
       const r = await api.setProjectArchived(p.id, archived)
       if (r.ok) {
-        onToast(archived ? `${p.label} archived — jobs untouched` : `${p.label} unarchived`)
+        onToast(
+          archived
+            ? p.derived
+              ? `${p.label} promoted & archived — jobs untouched`
+              : `${p.label} archived — jobs untouched`
+            : `${p.label} unarchived`,
+        )
         onChanged()
       } else {
         onToast(r.error || 'Failed')
@@ -180,7 +186,7 @@ export default function ProjectsView({
           {j.name}
         </button>
         <span className="dim mono proj-meta">
-          {j.backend === 'codex' ? 'Codex' : 'OpenCode'} · {j.schedule}
+          {j.backend === 'codex' ? 'Codex' : j.backend === 'agy' ? 'agy' : 'OpenCode'} · {j.schedule}
         </span>
         {j.status === 'running' ? (
           <Pill status="running" />
@@ -332,6 +338,7 @@ export default function ProjectsView({
       )}
 
       <div className="card">
+        <div className="table-scroll">
         <table>
           <thead>
             <tr>
@@ -374,22 +381,27 @@ export default function ProjectsView({
                       Shutdown
                     </button>
                   )}{' '}
-                  {!p.derived && (
-                    <button
-                      type="button"
-                      className="rowact danger-hover"
-                      disabled={busyProject === p.id || p.enabled_count > 0}
-                      title={p.enabled_count > 0 ? 'Shutdown the project first' : 'Archive project'}
-                      onClick={() => setArchived(p, true)}
-                    >
-                      Archive
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="rowact danger-hover"
+                    disabled={busyProject === p.id || p.enabled_count > 0}
+                    title={
+                      p.enabled_count > 0
+                        ? 'Shutdown the project first'
+                        : p.derived
+                          ? 'Save as a project and archive it'
+                          : 'Archive project'
+                    }
+                    onClick={() => setArchived(p, true)}
+                  >
+                    Archive
+                  </button>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+        </div>
       </div>
 
       {archivedProjects.length > 0 && (

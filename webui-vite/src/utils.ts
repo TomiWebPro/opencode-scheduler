@@ -1,4 +1,4 @@
-// Ported verbatim from webui.py PAGE helpers (fmtDur) to keep display parity.
+// Ported helpers + live client-side relative time formatting.
 export function fmtDur(s: number | null | undefined): string {
   s = Math.max(0, Math.round(s || 0))
   if (s < 90) return s + 's'
@@ -8,8 +8,27 @@ export function fmtDur(s: number | null | undefined): string {
   return Math.floor(s / 86400) + 'd' + String(h % 24).padStart(2, '0') + 'h'
 }
 
+export function fmtDeltaShort(sec: number): string {
+  const s = Math.max(0, Math.round(Math.abs(sec)))
+  if (s < 90) return `${s}s`
+  if (s < 5400) return `${Math.floor(s / 60)}m`
+  if (s < 172800) return `${Math.floor(s / 3600)}h`
+  return `${Math.floor(s / 86400)}d`
+}
+
 export function fmtDateTime(tsSeconds: number): string {
   return new Date(tsSeconds * 1000).toLocaleString()
+}
+
+export function fmtNextIn(nextRunAt: number | null | undefined, nowSec: number, fallback?: string | null): string | null {
+  if (!nextRunAt) return fallback ?? null
+  const d = nextRunAt - nowSec
+  return d <= 0 ? 'due now' : `in ${fmtDeltaShort(d)}`
+}
+
+export function fmtLastAgo(lastRunAt: number | null | undefined, nowSec: number, fallback?: string | null): string | null {
+  if (!lastRunAt) return fallback ?? null
+  return fmtDeltaShort(nowSec - lastRunAt)
 }
 
 /**

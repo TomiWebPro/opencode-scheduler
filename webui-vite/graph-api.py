@@ -9,6 +9,8 @@ the production webui.py on 8788. The scheduler daemon/core is untouched.
 
 Run: python3 graph-api.py [port]   (default 8790, env GRAPH_PORT overrides)
 """
+import gzip
+import hashlib
 import json
 import os
 import re
@@ -56,10 +58,18 @@ JOB_FIELDS = (
     "id,name,dir,schedule,backend,model,auto_approve,timeout_s,enabled,"
     "archived,status,last_run_at,next_run_at,prompt,check_prompt"
 )
+JOB_FIELDS_LITE = (
+    "id,name,dir,schedule,backend,model,auto_approve,timeout_s,enabled,"
+    "archived,status,last_run_at,next_run_at"
+)
 RUN_FIELDS = (
     "r.id,r.job_id,r.started_at,r.finished_at,r.duration_s,r.exit_code,r.status,"
     "r.check_passed,r.report_score"
 )
+_TIMELINE_CACHE = {"at": 0.0, "data": None}
+_TIMELINE_LOCK = threading.Lock()
+_GRAPH_CACHE = {}  # lite -> (at, data)
+_GRAPH_LOCK = threading.Lock()
 
 
 def loop_groups(links):
@@ -90,11 +100,17 @@ def loop_groups(links):
     return groups
 
 
-def graph():
+def graph(lite=False):
+    now = time.time()
+    with _GRAPH_LOCK:
+        hit = _GRAPH_CACHE.get(lite)
+        if hit and now - hit[0] < 1.5:
+            return hit[1]
+    fields = JOB_FIELDS_LITE if lite else JOB_FIELDS
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
-        jobs = [dict(r) for r in conn.execute(f"SELECT {JOB_FIELDS} FROM jobs ORDER BY id")]
+        jobs = [dict(r) for r in conn.execute(f"SELECT {fields} FROM jobs ORDER BY id")]
         try:
             links = [
                 dict(r)
@@ -106,11 +122,91 @@ def graph():
             links = []
     finally:
         conn.close()
-    return {"now": time.time(), "jobs": jobs, "links": links, "loops": loop_groups(links)}
+    res = {"now": now, "jobs": jobs, "links": links, "loops": loop_groups(links)}
+    with _GRAPH_LOCK:
+        _GRAPH_CACHE[lite] = (now, res)
+    return res
 
 
-def timeline(limit=600):
-    """Recent runs (started_at DESC) for the Time portal timeline."""
+def _run_bucket(r):
+    st = r.get("status")
+    ec = r.get("exit_code")
+    if st == "running":
+        return "running"
+    if ec == 0 or st == "SUCCESS":
+        return "ok"
+    if st == "ABORTED" or ec is None:
+        return "aborted"
+    return "err"
+
+
+def _coalesce_runs(rows, gap_s=240):
+    """Merge back-to-back runs of the same job & outcome within gap_s.
+
+    Keeps full 24h coverage fast and readable (no 5,000 overlapping buttons)
+    while preserving running runs and aborted markers individually.
+    """
+    by_job = {}
+    for r in rows:
+        by_job.setdefault(r["job_id"], []).append(r)
+
+    merged = []
+    for job_runs in by_job.values():
+        job_runs.sort(key=lambda r: r["started_at"] or 0)
+        cur = None
+        cur_bucket = None
+        for r in job_runs:
+            b = _run_bucket(r)
+            s = r["started_at"] or 0
+            e = r["finished_at"] or s
+            # Never coalesce running runs or aborted/unknown-duration runs.
+            if b in ("running", "aborted"):
+                if cur is not None:
+                    merged.append(cur)
+                    cur = None
+                    cur_bucket = None
+                out = dict(r)
+                out["count"] = 1
+                merged.append(out)
+                continue
+            if (
+                cur is not None
+                and cur_bucket == b
+                and s - (cur["finished_at"] or cur["started_at"] or 0) <= gap_s
+            ):
+                # Keep latest run's id so clicking opens the most recent report.
+                cur["id"] = r["id"]
+                if e > (cur["finished_at"] or 0):
+                    cur["finished_at"] = r["finished_at"]
+                cur["duration_s"] = (cur["duration_s"] or 0) + (r["duration_s"] or 0)
+                cur["count"] = cur.get("count", 1) + 1
+                cur["exit_code"] = r["exit_code"]
+                cur["check_passed"] = r["check_passed"]
+                cur["report_score"] = r["report_score"]
+            else:
+                if cur is not None:
+                    merged.append(cur)
+                cur = dict(r)
+                cur["count"] = 1
+                cur_bucket = b
+        if cur is not None:
+            merged.append(cur)
+
+    merged.sort(key=lambda r: r["started_at"] or 0, reverse=True)
+    return merged
+
+
+def timeline(window_s=86400, max_scan=10000):
+    """Full 24h runs timeline via PK backward scan + smart coalescing.
+
+    Covers the entire 24h window (instead of truncating at 600 raw rows / ~12h),
+    keeps payload tiny (~10-20 KB gzipped), and caches for 2s.
+    """
+    now = time.time()
+    cutoff = now - window_s
+    with _TIMELINE_LOCK:
+        if _TIMELINE_CACHE["data"] is not None and now - _TIMELINE_CACHE["at"] < 2.0:
+            return _TIMELINE_CACHE["data"]
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
     try:
@@ -118,13 +214,34 @@ def timeline(limit=600):
             dict(r)
             for r in conn.execute(
                 f"SELECT {RUN_FIELDS}, j.name AS job_name FROM runs r "
-                "JOIN jobs j ON j.id=r.job_id ORDER BY r.started_at DESC LIMIT ?",
-                (limit,),
+                "JOIN jobs j ON j.id=r.job_id ORDER BY r.id DESC LIMIT ?",
+                (max_scan,),
             )
         ]
     finally:
         conn.close()
-    return {"now": time.time(), "runs": rows}
+    truncated = len(rows) == max_scan and bool(rows) and (rows[-1]["started_at"] or 0) > cutoff
+    in_window = [
+        r for r in rows
+        if (r["started_at"] or 0) <= now
+        and (
+            r["status"] == "running"
+            or (r["started_at"] or 0) >= cutoff
+            or (r["finished_at"] is not None and r["finished_at"] >= cutoff and r["duration_s"] is not None)
+        )
+    ]
+    coalesced = _coalesce_runs(in_window, gap_s=240)
+    res = {
+        "now": now,
+        "window_s": window_s,
+        "raw_count": len(in_window),
+        "truncated": truncated,
+        "runs": coalesced,
+    }
+    with _TIMELINE_LOCK:
+        _TIMELINE_CACHE["at"] = now
+        _TIMELINE_CACHE["data"] = res
+    return res
 
 
 def load_registry():
@@ -333,8 +450,12 @@ def create_project(body):
 
 
 def set_project_archived(body):
-    """Archive/unarchive a registry project. Organizational only: jobs keep
-    their assignment and state; the UI stops offering the project."""
+    """Archive/unarchive a registry project.
+
+    If archiving a derived (by-name) bucket that is not yet in projects.json,
+    promote it into a real registry entry (recording its current job names)
+    and archive it in one step. Jobs keep their state untouched.
+    """
     if not isinstance(body, dict):
         return 400, {"error": "expected object"}
     pid = str(body.get("project", ""))
@@ -343,13 +464,37 @@ def set_project_archived(body):
         return 400, {"error": "archived must be boolean"}
     with _REGISTRY_LOCK:
         reg = load_registry()
-        proj = next((p for p in reg["projects"] if p["id"] == pid), None)
+        defs = {p["id"]: p for p in reg["projects"]}
+        all_jobs = _all_jobs()
+        proj = defs.get(pid)
+        promoted = False
         if not proj:
-            return 404, {"error": "unknown project"}
+            if not archived or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", pid):
+                return 404, {"error": "unknown project"}
+            bucket_jobs = [
+                j for j in all_jobs
+                if resolve_project(j["name"], reg, defs)["id"] == pid
+            ]
+            if not bucket_jobs:
+                return 404, {"error": "unknown project"}
+            blockers = [j["name"] for j in bucket_jobs if not j["archived"] and j["enabled"]]
+            if blockers:
+                shown = ", ".join(blockers[:3]) + ("…" if len(blockers) > 3 else "")
+                return 409, {"error": f"shutdown the project first ({len(blockers)} enabled: {shown})"}
+            proj = {
+                "id": pid,
+                "label": pid,
+                "color": "#77839c",
+                "prefixes": [],
+                "names": [j["name"] for j in bucket_jobs],
+                "archived": True,
+            }
+            reg["projects"].append(proj)
+            save_registry(reg)
+            return 200, {"ok": True, "project": pid, "archived": True, "promoted": True}
         if archived:
-            defs = {p["id"]: p for p in reg["projects"]}
             blockers = [
-                j["name"] for j in _all_jobs()
+                j["name"] for j in all_jobs
                 if not j["archived"] and j["enabled"]
                 and resolve_project(j["name"], reg, defs)["id"] == pid
             ]
@@ -361,7 +506,7 @@ def set_project_archived(body):
         else:
             proj.pop("archived", None)
         save_registry(reg)
-    return 200, {"ok": True, "project": pid, "archived": archived}
+    return 200, {"ok": True, "project": pid, "archived": archived, "promoted": promoted}
 
 
 def job_action(body):
@@ -601,7 +746,7 @@ def configure_job(body):
     if not JOB_NAME_RE.fullmatch(name):
         return 400, {"error": "invalid job name"}
     backend = body.get("backend")
-    if backend is not None and backend not in ("opencode", "codex"):
+    if backend is not None and backend not in ("opencode", "codex", "agy"):
         return 400, {"error": "invalid backend"}
     model_present = "model" in body
     model = body.get("model")
@@ -635,7 +780,9 @@ def configure_job(body):
     finally:
         conn.close()
     eff_backend = backend or current_backend
-    if model_present and model:
+    if model_present and model and eff_backend != "agy":
+        # agy model IDs (gemini-helium-*, gemini-4-hydrogen-*) are not in the
+        # OpenCode model list; agy itself rejects unknown IDs at run time.
         allowed, _ = models_list()
         if model not in allowed and model != current_model:
             return 400, {"error": "unknown model"}
@@ -781,28 +928,57 @@ def loop_power(body):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _json(self, obj, code=200):
-        data = json.dumps(obj, default=str).encode()
+    def _json(self, obj, code=200, etag_obj=None):
+        data = json.dumps(obj, default=str, separators=(",", ":")).encode()
+        etag = None
+        if code == 200 and self.command == "GET":
+            src = data if etag_obj is None else json.dumps(etag_obj, default=str, separators=(",", ":")).encode()
+            etag = f'"{hashlib.blake2b(src, digest_size=10).hexdigest()}"'
+            inm = self.headers.get("If-None-Match")
+            if inm and inm.strip() == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
+        accept = self.headers.get("Accept-Encoding", "")
+        use_gzip = "gzip" in accept and len(data) > 512
+        body = gzip.compress(data, compresslevel=5) if use_gzip else data
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if etag:
+            self.send_header("ETag", etag)
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        self.wfile.write(data)
+        self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?")[0]
+        parts = self.path.split("?", 1)
+        path = parts[0]
+        query = parts[1] if len(parts) > 1 else ""
         if path not in ("/api/graph", "/api/timeline", "/api/models", "/api/projects", "/api/daemon"):
             return self._json({"error": "unknown"}, 404)
         try:
             if path == "/api/graph":
-                return self._json(graph())
+                lite = "lite=1" in query
+                g = graph(lite=lite)
+                return self._json(g, etag_obj={"j": g["jobs"], "l": g["links"], "o": g["loops"]})
             if path == "/api/timeline":
-                return self._json(timeline())
+                t = timeline()
+                return self._json(t, etag_obj=t["runs"])
             if path == "/api/projects":
                 return self._json(projects_payload())
             if path == "/api/daemon":
-                return self._json(daemon_payload())
+                d = daemon_payload()
+                ev = {k: v for k, v in d.items() if k not in ("now", "deferred")}
+                ev["deferred_ids"] = [
+                    (x.get("id"), x.get("deferred_since"), x.get("reason")) for x in d.get("deferred", [])
+                ]
+                return self._json(d, etag_obj=ev)
             models, default = models_list()
             return self._json({"models": models, "default_opencode": default, "count": len(models)})
         except Exception as e:  # keep the core untouched on any failure

@@ -29,11 +29,9 @@ SCHEDULER=~/opencode-scheduler/scheduler.py
 SCHEDULER=ocsched
 
 # --- PREFERRED: tiny state views (use these first, not raw SQL) ---
-python3 $SCHEDULER overview            # 10-line summary: active/running/due/failures
-python3 $SCHEDULER overview --json     # machine-readable version
-python3 $SCHEDULER health              # one line per job, no prompts
-python3 $SCHEDULER state <name>        # curated job state: links + last 3 runs
-python3 $SCHEDULER state <name> --json # machine-readable version
+python3 $SCHEDULER overview [--all] [--json]   # 10-line summary: active/running/due/failures
+python3 $SCHEDULER health [--all] [--json]     # one line per job, no prompts
+python3 $SCHEDULER state <name> [--full] [--json] # curated job state: links + last 3 runs
 
 # --- Add a job ---
 # cron expression (5 fields: min hour dom month dow)
@@ -45,9 +43,26 @@ python3 $SCHEDULER add --name <name> --prompt "<prompt>" --every 30m --auto
 # one-shot (runs once then disables itself)
 python3 $SCHEDULER add --name <name> --prompt "<prompt>" --once --auto
 
-# with verifier (optional)
+# useful optional flags on add:
+#   --dir <path>           working directory (default .)
+#   --backend <bname>      opencode (default) | codex | agy
+#   --agent <name>         opencode agent profile
+#   --model <id>           model override
+#   --check-prompt "<p>"   verifier instructions (runs as second agent task)
+#   --no-report            skip the post-run agent quality report
+#   --timeout <sec>        max seconds per run (default 10800 = 3h)
+#   --after <p1,p2>        auto-start after parent job(s) finish
+#   --after-on <cond>      SUCCESS (default) | FAILURE | ALWAYS
+#   --trigger <c1,c2>      existing job(s) that auto-start after this one
+#   --allow-cycle          allow chain links that close a relay loop
+
+# Antigravity (agy) backend — see "Backends" below
 python3 $SCHEDULER add --name <name> --prompt "<prompt>" --every 1h --auto \
-  --check-prompt "Verify that <expected outcome>."
+  --backend agy --model gemini-helium-low
+# modify an existing job in place (keeps prompt, history, chain links):
+python3 $SCHEDULER configure <job> [--prompt "<p>"] [--backend B] [--model M] [--timeout N]
+# note: switching --backend resets the model to the new backend's default unless --model is given.
+# To CLEAR a model override on the same backend, use workflow_ops.py models --default --apply (below).
 
 # --- Chains: auto-start after another job finishes (one-to-many) ---
 # child waits for parent(s); --on SUCCESS (default) | FAILURE | ALWAYS
@@ -55,8 +70,8 @@ python3 $SCHEDULER add --name step2 --prompt "..." --once --auto --after step1
 python3 $SCHEDULER add --name fanout --prompt "..." --once --auto --trigger worker-a,worker-b
 python3 $SCHEDULER link step3 --after step1,step2 --on SUCCESS
 python3 $SCHEDULER unlink step3 --after step2   # or: unlink step3 --all
-python3 $SCHEDULER graph                        # all chains
-python3 $SCHEDULER graph step3                  # chains touching one job
+python3 $SCHEDULER graph [--json]               # all chains
+python3 $SCHEDULER graph step3 [--json]         # chains touching one job
 
 # --- Relay loops (self-continuing workforce) -----------------------------
 # Cycles are refused by default. Opt in with --allow-cycle to close a loop.
@@ -68,6 +83,44 @@ python3 $SCHEDULER add --name relay-b --prompt "..." --once --auto --after relay
 python3 $SCHEDULER link relay-a --after relay-b --on ALWAYS --allow-cycle
 # @once jobs with a parent are parked at creation (next_run far future), so
 # only the root fires on setup; the chain then drives every subsequent run.
+
+# --- Pausing jobs properly (standalone, relay loops, chains, projects) ---
+# CRITICAL: When pausing a job, ALWAYS check if it belongs to a loop or chain!
+# Why: `trigger_dependents()` intentionally re-arms children whose state is
+# `enabled=0 AND status='done'` (so reusable @once chains keep working).
+# If you only disable one node of a relay loop — or leave any member in
+# `status='done'` — the finishing sibling will RE-ENABLE it and keep the loop
+# running!
+#
+# Use the right command for each job type:
+#   1. Standalone cron / interval / @once:
+#        python3 $SCHEDULER pause <name>
+#   2. Relay loop (cycle of @once jobs, e.g. sk-v2-issue-2 <-> sk-v2-issue-2-relay):
+#        python3 $SCHEDULER pause <any-member> --loop
+#      (disables EVERY cycle member AND flips any `done` member to `pending`
+#      so the next handoff sees enabled=0 + status=pending and STOPS cleanly;
+#      any currently running member finishes its current run and stays visible
+#      as `running` until done.)
+#   3. Connected chain (DAG / fan-out / fan-in):
+#        python3 $SCHEDULER pause <any-member> --chain
+#      (or pause a single downstream node with `pause <node>` to stop there.)
+#   4. Whole project:
+#        curl -s -X POST http://127.0.0.1:8790/api/projects/shutdown \
+#          -H 'Content-Type: application/json' -d '{"project":"studyking"}'
+#   5. Verify it is truly paused:
+#        python3 $SCHEDULER graph <name>
+#        python3 $SCHEDULER state <name>
+#      Confirm EVERY loop member has `enabled=0` and `status != 'done'`
+#      (`pending`, or `running` while finishing its final turn).
+#
+# Note: `pause` and `disable` take effect immediately with the running daemon
+# (no daemon restart needed). `disable` preserves `running` status and warns
+# loudly if the job sits inside an active relay loop.
+#
+# Alternative (WebUI sidecar API, same relay-safe OFF semantics):
+#   curl -s -X POST http://127.0.0.1:8790/api/loops/power \
+#     -H 'Content-Type: application/json' \
+#     -d '{"state":"off","members":[654,671],"roots":[654],"kind":"relay"}'
 
 # --- Projects (backend registry in the WebUI sidecar, NOT scheduler.db) ---
 # Every job belongs to exactly one project, resolved by the backend:
@@ -81,7 +134,9 @@ curl -s -X POST http://127.0.0.1:8790/api/projects/assign \
 curl -s -X POST http://127.0.0.1:8790/api/projects/create \
   -H 'Content-Type: application/json' -d '{"label":"LLM Chess","prefixes":["lmchess-"]}'
 # archive/unarchive a project itself (organizational only; jobs untouched;
-# archive is refused with 409 while the project has enabled jobs — shutdown first):
+# archive is refused with 409 while the project has enabled jobs — shutdown first;
+# archiving a derived `(by name)` bucket promotes it into a real projects.json
+# entry with its current job names and archives it in one step):
 curl -s -X POST http://127.0.0.1:8790/api/projects/archive \
   -H 'Content-Type: application/json' -d '{"project":"ps","archived":true}'
 # clear the assignment (back to Auto = prefix rule / derived bucket):
@@ -95,30 +150,70 @@ curl -s -X POST http://127.0.0.1:8790/api/projects/enable \
   -H 'Content-Type: application/json' -d '{"project":"studyking"}'
 
 # --- Manage ---
-python3 $SCHEDULER list                    # active jobs (archived/done hidden)
-python3 $SCHEDULER list --all              # everything including archived/done
+python3 $SCHEDULER list [--all] [--json]   # active jobs (archived/done hidden unless --all)
 python3 $SCHEDULER hide <name>             # hide from default views (less context noise)
-python3 $SCHEDULER unhide <name>           # (= archive/unhide)
-python3 $SCHEDULER status <name>           # job details + recent runs + chain links
+python3 $SCHEDULER archive <name>          # alias for hide
+python3 $SCHEDULER unhide <name>           # unarchive
+python3 $SCHEDULER status <name> [--limit N] # job details + recent runs (default 5) + chain links
 python3 $SCHEDULER run-now <name>          # trigger immediately
 python3 $SCHEDULER enable <name>           # re-enable
-python3 $SCHEDULER disable <name>          # pause
+python3 $SCHEDULER disable <name>          # pause (preserves running status; warns if in a relay loop)
+python3 $SCHEDULER pause <name>            # safe pause (preserves running status)
+python3 $SCHEDULER pause <name> --loop     # pause ALL members of a relay loop atomically
+python3 $SCHEDULER pause <name> --chain    # pause ALL members of a connected chain
 python3 $SCHEDULER rename <old> <new>      # rename in place (keeps runs + links)
 python3 $SCHEDULER remove <name>           # delete one job
-python3 $SCHEDULER clear                   # delete ALL jobs (asks confirmation)
-python3 $SCHEDULER clear -y                # delete ALL jobs (skip confirmation)
+python3 $SCHEDULER clear [-y|--yes]        # delete ALL jobs and runs (-y skips confirmation)
+
+# --- Daemon & recovery ---
+python3 $SCHEDULER daemon [--poll 10] [--workers 2] # start scheduler daemon (normally systemd)
+python3 $SCHEDULER set-workers <N>         # set runtime worker-pool limit (1-100, no restart)
+python3 $SCHEDULER heal                    # repair stranded running run/job records now
+python3 $SCHEDULER notify                  # send a test email notification
 
 # --- History ---
-python3 $SCHEDULER runs                    # recent runs
-python3 $SCHEDULER runs -v                 # with report excerpts
-python3 $SCHEDULER report <run_id>         # full agent report
-python3 $SCHEDULER journal                 # timeline of everything
+python3 $SCHEDULER runs [<job>] [--limit N] [-v|--verbose] [--all] # run history (default 20, hides archived)
+python3 $SCHEDULER report <run_id>         # full agent report for one run
+python3 $SCHEDULER journal [--tail N] [--clear] # timeline of events (default last 50; --clear truncates)
 
 # --- Live agents (how many are deployed, on what task) ---
-oc-log                             # live refreshing TUI (global shortcut)
-oc-log agents                      # one-shot snapshot (or: $SCHEDULER agents)
-python3 $SCHEDULER agents --json           # machine-readable snapshot
-python3 $SCHEDULER top -n 5                # refresh every 5s
+oc-log                                     # live refreshing TUI (global shortcut)
+oc-log agents                              # one-shot snapshot (or: $SCHEDULER agents)
+python3 $SCHEDULER agents [--json] [--once] # machine-readable snapshot (--once alias)
+python3 $SCHEDULER top [-n SEC] [--once] [--json] # live TUI refresh every SEC (default 2.0)
+
+# --- Workflow helper script (~/opencode-scheduler/workflow_ops.py) ---
+# Global flags: --config <path> --db <path>
+python3 ~/opencode-scheduler/workflow_ops.py recover <profile> [--apply]
+python3 ~/opencode-scheduler/workflow_ops.py merge <profile> <branch> <message>
+# Bulk model updates or clearing a model override back to backend default:
+python3 ~/opencode-scheduler/workflow_ops.py models --match <glob> [--backend B] \
+  --model <id> [--apply]
+python3 ~/opencode-scheduler/workflow_ops.py models --match <glob> [--backend B] \
+  --default [--apply]
+
+# --- Local HTTP APIs (loopback only) ---
+# Sidecar (127.0.0.1:8790, graph-api.py; GET supports gzip + ETag/304):
+#   GET  /api/graph[?lite=1]         jobs + links + loops (lite omits prompts)
+#   GET  /api/timeline               24h coalesced runs timeline
+#   GET  /api/models                 OpenCode model catalog + default
+#   GET  /api/projects               registry + job->project assignment + overrides
+#   GET  /api/daemon                 worker-pool status, busy/free/deferred queue
+#   POST /api/daemon/workers         {"workers": 1..100}
+#   POST /api/configure              {"name","backend?","model?","timeout?","prompt?"}
+#   POST /api/jobs/action            {"name","action":"enable|disable|hide|unhide"}
+#   POST /api/loops/power            {"state":"on|off","members":[...],"roots":[...],"kind":"relay|chain|cron"}
+#   POST /api/projects/{shutdown,enable,assign,create,archive}
+#
+# WebUI backend (127.0.0.1:8788, webui.py; GET supports gzip + ETag/304):
+#   GET  /api/jobs[?all=1&lite=1]    job list (lite omits prompts)
+#   GET  /api/job?id=<id>            single job with full prompt/check_prompt
+#   GET  /api/runs[?job_id=<id>]     recent runs (limit 100)
+#   GET  /api/report?id=<id>         single run + job_name + final assistant reply
+#   GET  /api/journal                recent activity log entries (tail-seeked)
+#   GET  /api/agents                 cached live agent snapshot
+#   POST /api/add                    create a job
+#   POST /api/jobs/<name>/{enable,disable,remove,run-now}
 ```
 
 ## Schedules
@@ -144,6 +239,56 @@ date "+%H %M %d %m"   # e.g. "14 30 23 08"
 # if it's already past 9pm, it means tonight (which may be impossible)
 # so use tomorrow's date or ask the user.
 ```
+
+## Backends
+
+Every job runs on one of three agent CLIs (`--backend` on `add` /
+`configure`, default `opencode`):
+
+| Backend | CLI | `--auto` means | `--model` values |
+|---|---|---|---|
+| `opencode` | `opencode run` | `--auto` (approve tools) | OpenCode model ids |
+| `codex` | `codex exec` | `--dangerously-bypass-approvals-and-sandbox` | `gpt-…[:effort]` |
+| `agy` | Antigravity `agy --no-server --output-format json --print=<prompt>` | `--dangerously-skip-permissions` | agy ids, see below |
+
+- **Migrating a job:** `configure <job> --backend agy` switches it in place
+  (prompt, runs history and chain links are kept). Switching backend resets
+  the model to the new backend's default unless `--model` is given in the
+  same command; re-configuring with the same backend keeps the model.
+  Verify with `scheduler.py status <job>` (prints `backend=…`).
+- **agy models** (`agy models`): `gemini-helium-{low,medium,high,xhigh}`,
+  `gemini-4-hydrogen-{low,medium,high,xhigh}`. An unknown model id fails the
+  run immediately (exit 1, `status=ERROR`; the error text lands in the run
+  output/log). Omit `--model` for agy's account default.
+- **agy execution details:** cwd is the job's `--dir` (also passed as
+  `--add-dir`); `--no-server` (embedded server) so a scheduler timeout kill
+  actually stops the turn; one attempt only (no transient retry/resume —
+  same as codex); the agy `conversation_id` is stored as the run's session
+  id and its `response` as the output text. Verifier (`--check-prompt`) and
+  QA-report runs use the job's backend too.
+- **Prompt/`--agent` caveat:** `compose_message` prepends the
+  `.opencode/agents/<agent>.md` protocol text for every backend; no agy
+  `--agent` is passed (this box has no agy agents configured). For agy jobs
+  keep prompts self-contained and reference instruction files by path in
+  the prompt itself.
+- **Quota:** check with `agy usage` (weekly + 5h limits). Quota exhaustion
+  is a plain FAILURE run — the opencode-specific QUOTA tagging
+  (`FreeUsageLimit`, exit −3) does not apply to agy.
+- **Daemon restart required:** the daemon loads the backend code at start.
+  After any `scheduler.py` edit, restart it before enabling agy jobs —
+  `systemctl --user restart opencode-scheduler.service` — because a daemon
+  running pre-agy code would misrun an `agy` job as opencode. A restart
+  briefly orphans in-flight runs; `self_heal` recovers relay loops
+  (ABORTED run fires ALWAYS-linked dependents). The UI services
+  (webui 8788, console 8789, graph-api 8790) likewise need a restart to
+  pick up backend-list changes:
+  `systemctl --user restart opencode-scheduler-webui.service opencode-scheduler-console.service opencode-scheduler-webui-graph.service`.
+
+A ready-made end-to-end test exists as the **archived** `agy-smoke` job
+(@once, `gemini-helium-low`, dir `/tmp/opencode/agy-smoke`, `enabled=0`, `status=done`):
+to re-run it, `scheduler.py unhide agy-smoke && scheduler.py enable agy-smoke && scheduler.py run-now agy-smoke`
+runs it once (creates `agy-smoke-ok.txt` containing `AGY_SMOKE_OK`, replies
+`DONE`); then `hide agy-smoke` (or `remove agy-smoke`).
 
 ## Projects
 

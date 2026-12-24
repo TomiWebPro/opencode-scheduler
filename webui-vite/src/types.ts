@@ -36,6 +36,8 @@ export interface Run {
   id: number
   job_id: number
   job_name?: string
+  job_backend?: string | null
+  job_model?: string | null
   started_at: number
   finished_at?: number | null
   duration_s: number | null
@@ -121,10 +123,14 @@ export interface TimelineRun {
   status: string
   check_passed?: number | null
   report_score?: number | null
+  count?: number
 }
 
 export interface TimelineData {
   now: number
+  window_s?: number
+  raw_count?: number
+  truncated?: boolean
   runs: TimelineRun[]
 }
 

@@ -14,11 +14,11 @@ import { fmtDateTime } from '../utils'
 import { isCronSchedule } from '../cron'
 
 const EDGE_COLORS: Record<string, string> = {
-  SUCCESS: '#35d99a',
-  FAILURE: '#ff7d7d',
-  ALWAYS: '#6ea8ff',
+  SUCCESS: 'var(--ok)',
+  FAILURE: 'var(--err)',
+  ALWAYS: 'var(--acc)',
 }
-const edgeColor = (on: string) => EDGE_COLORS[on] ?? '#a9b4c9'
+const edgeColor = (on: string) => EDGE_COLORS[on] ?? 'var(--dim)'
 
 function workflowKindLabel(w: Workflow, byId: Map<number, GraphJob>): string {
   if (w.kind === 'relay') return 'Relay loop'
@@ -170,11 +170,12 @@ function RingDiagram({
           return (
             <g key={`${id}-${next}`}>
               <path
+                className={edge.on_status === 'FAILURE' ? undefined : 'flow-anim'}
                 d={`M ${s.x} ${s.y} Q ${ctrl.x} ${ctrl.y} ${e2.x} ${e2.y}`}
                 fill="none"
                 stroke={edgeColor(edge.on_status)}
                 strokeWidth={2.25}
-                strokeDasharray={edge.on_status === 'FAILURE' ? '6 4' : undefined}
+                strokeDasharray={edge.on_status === 'FAILURE' ? '6 4' : '7 4'}
                 markerEnd={`url(#arrow-${edge.on_status})`}
               />
               <text
@@ -432,6 +433,7 @@ function CronLoopDiagram({
           </marker>
         </defs>
         <path
+          className={state === 'Paused' ? undefined : 'flow-anim'}
           d={path}
           fill="none"
           stroke={color}
